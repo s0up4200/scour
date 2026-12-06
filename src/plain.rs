@@ -1,6 +1,8 @@
 use crate::classify::is_whole_unit;
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, DiskStats, SystemHint, Verdict};
+use crate::theme::Theme;
+use ratatui::style::Color;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -93,7 +95,8 @@ pub fn render_json(tree: &DirTree, opts: PlainOptions) -> Result<String, serde_j
 }
 
 pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
-    let c = Ansi::new(opts.color);
+    let theme = Theme::detect();
+    let c = Ansi::new(opts.color, &theme);
     let total = tree.disk.total_bytes;
     let used = tree.disk.used_bytes;
     let avail = tree.disk.available_bytes;
@@ -105,7 +108,7 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
 
     println!(
         "{}scour{}  {}  {}({} files in {}){}",
-        c.bold,
+        c.accent_bold,
         c.reset,
         shorten_home(&tree.scan_path, &tree.home_path),
         c.dim,
@@ -118,11 +121,11 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
         let bar_w = 40usize;
         let filled = ((pct / 100.0) * bar_w as f64).round().clamp(0.0, bar_w as f64) as usize;
         let bar_color = if pct >= 85.0 {
-            c.red
+            &c.red
         } else if pct >= 70.0 {
-            c.yellow
+            &c.yellow
         } else {
-            c.green
+            &c.green
         };
         println!(
             "{}{}{}{}{}  {} / {} ({:.0}%) · {}{} free{}",
@@ -185,12 +188,12 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
             let display = if n.is_dir { format!("{rel}/") } else { rel };
             let tag = n.verdict.tag();
             let tag_color = match n.verdict {
-                Verdict::Llm => c.magenta,
-                Verdict::Cache => c.cyan,
-                Verdict::Junk => c.yellow,
-                Verdict::Unused => c.dim,
-                Verdict::System | Verdict::Protected => c.red,
-                Verdict::Yours => c.reset,
+                Verdict::Llm => &c.magenta,
+                Verdict::Cache => &c.cyan,
+                Verdict::Junk => &c.yellow,
+                Verdict::Unused => &c.dim,
+                Verdict::System | Verdict::Protected => &c.red,
+                Verdict::Yours => &c.reset,
             };
             let age = format::short_age(n.mtime_secs, tree.now_secs);
             println!(
@@ -236,40 +239,62 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
 }
 
 struct Ansi {
-    bold: &'static str,
-    dim: &'static str,
-    red: &'static str,
-    green: &'static str,
-    yellow: &'static str,
-    cyan: &'static str,
-    magenta: &'static str,
-    reset: &'static str,
+    bold: String,
+    accent_bold: String,
+    dim: String,
+    red: String,
+    green: String,
+    yellow: String,
+    cyan: String,
+    magenta: String,
+    reset: String,
 }
 
 impl Ansi {
-    fn new(enabled: bool) -> Self {
-        if enabled {
-            Self {
-                bold: "\x1b[1m",
-                dim: "\x1b[2m",
-                red: "\x1b[31m",
-                green: "\x1b[32m",
-                yellow: "\x1b[33m",
-                cyan: "\x1b[36m",
-                magenta: "\x1b[35m",
-                reset: "\x1b[0m",
-            }
-        } else {
-            Self {
-                bold: "",
-                dim: "",
-                red: "",
-                green: "",
-                yellow: "",
-                cyan: "",
-                magenta: "",
-                reset: "",
-            }
+    fn new(enabled: bool, theme: &Theme) -> Self {
+        if !enabled {
+            return Self {
+                bold: String::new(),
+                accent_bold: String::new(),
+                dim: String::new(),
+                red: String::new(),
+                green: String::new(),
+                yellow: String::new(),
+                cyan: String::new(),
+                magenta: String::new(),
+                reset: String::new(),
+            };
         }
+        if theme.is_omarchy {
+            return Self {
+                bold: "\x1b[1m".to_string(),
+                accent_bold: format!("\x1b[1m{}", fg_code(theme.accent, "\x1b[1m")),
+                dim: fg_code(theme.fg_muted, "\x1b[2m"),
+                red: fg_code(theme.red, "\x1b[31m"),
+                green: fg_code(theme.green, "\x1b[32m"),
+                yellow: fg_code(theme.yellow, "\x1b[33m"),
+                cyan: fg_code(theme.cyan, "\x1b[36m"),
+                magenta: fg_code(theme.magenta, "\x1b[35m"),
+                reset: "\x1b[0m".to_string(),
+            };
+        }
+        Self {
+            bold: "\x1b[1m".to_string(),
+            accent_bold: "\x1b[1m".to_string(),
+            dim: "\x1b[2m".to_string(),
+            red: "\x1b[31m".to_string(),
+            green: "\x1b[32m".to_string(),
+            yellow: "\x1b[33m".to_string(),
+            cyan: "\x1b[36m".to_string(),
+            magenta: "\x1b[35m".to_string(),
+            reset: "\x1b[0m".to_string(),
+        }
+    }
+}
+
+fn fg_code(color: Color, fallback: &str) -> String {
+    match color {
+        Color::Rgb(r, g, b) => format!("\x1b[38;2;{r};{g};{b}m"),
+        _ => fallback.to_string(),
     }
 }

@@ -7,4 +7,5 @@ pub mod format;
 pub mod model;
 pub mod plain;
 pub mod scanner;
+pub mod theme;
 pub mod tui;

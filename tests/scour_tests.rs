@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+use ratatui::style::Color;
 use scour::classify::{classify_path, is_protected, is_whole_unit};
 use scour::delete::{DeleteMode, collapse_nested, delete_nodes};
 use scour::disk::XdgDirs;
 use scour::model::{ScanProgress, Verdict};
 use scour::scanner::{ScanOptions, expand_summarized_node, scan};
+use scour::theme::{Theme, parse_hex_color};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -240,4 +242,62 @@ fn delete_engine_refuses_protected_agent_credentials() {
     assert_eq!(res.deleted_count, 0);
     assert_eq!(res.protected_skipped, 1);
     assert!(creds.exists(), "protected credential file must never be deleted");
+}
+
+#[test]
+fn omarchy_theme_parses_dark_and_light_palettes_and_falls_back_cleanly() {
+    let dark_toml = r##"
+mode = "dark"
+accent = "#7aa2f7"
+selection = "#292e42"
+muted = "#414868"
+background = "#1a1b26"
+darker_background = "#0e0e14"
+foreground = "#a9b1d6"
+dark_foreground = "#565f89"
+bright_foreground = "#c0caf5"
+red = "#f7768e"
+bright_red = "#ff7a93"
+cyan = "#449dab"
+magenta = "#ad8ee6"
+"##;
+    let dark = Theme::from_omarchy_toml(dark_toml, Some("tokyo-night".to_string()))
+        .expect("parse dark omarchy theme");
+    assert!(dark.is_omarchy);
+    assert_eq!(dark.name.as_deref(), Some("tokyo-night"));
+    assert_eq!(dark.accent, Color::Rgb(0x7a, 0xa2, 0xf7));
+    assert_eq!(dark.border_active, Color::Rgb(0x7a, 0xa2, 0xf7));
+    assert_eq!(dark.selection_bg, Color::Rgb(0x29, 0x2e, 0x42));
+    assert_eq!(dark.modal_bg, Color::Rgb(0x0e, 0x0e, 0x14));
+    assert_eq!(dark.badge_fg, Color::Rgb(0x1a, 0x1b, 0x26));
+    assert_eq!(dark.fg, Color::Rgb(0xc0, 0xca, 0xf5));
+    assert_eq!(dark.bright_red, Color::Rgb(0xff, 0x7a, 0x93));
+
+    let light_toml = r##"
+mode = "light"
+accent = "#1e66f5"
+selection = "#ccd0da"
+muted = "#acb0be"
+background = "#eff1f5"
+darker_background = "#d7d8dc"
+foreground = "#4c4f69"
+dark_foreground = "#9ca0b0"
+bright_foreground = "#4c4f69"
+"##;
+    let light = Theme::from_omarchy_toml(light_toml, Some("catppuccin-latte".to_string()))
+        .expect("parse light omarchy theme");
+    assert!(light.is_omarchy);
+    assert_eq!(light.badge_fg, Color::Rgb(0xef, 0xf1, 0xf5));
+    assert_eq!(light.fg, Color::Rgb(0x4c, 0x4f, 0x69));
+    assert_eq!(light.selection_bg, Color::Rgb(0xcc, 0xd0, 0xda));
+
+    assert!(Theme::from_omarchy_toml("not valid = [toml", None).is_none());
+    assert_eq!(parse_hex_color("#0db9d7"), Some(Color::Rgb(0x0d, 0xb9, 0xd7)));
+    assert_eq!(parse_hex_color("0db9d7"), Some(Color::Rgb(0x0d, 0xb9, 0xd7)));
+    assert_eq!(parse_hex_color("#fff"), None);
+    assert_eq!(parse_hex_color("#zzzzzz"), None);
+
+    let default = Theme::default_palette();
+    assert!(!default.is_omarchy);
+    assert_eq!(default.accent, Color::Cyan);
 }

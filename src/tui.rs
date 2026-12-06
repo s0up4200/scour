@@ -3,12 +3,13 @@ use crate::delete::{DeleteMode, DeleteSummary, EffectiveAction, collapse_nested,
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
 use crate::scanner::{ScanOptions, expand_summarized_node, scan};
+use crate::theme::{Theme, ThemeWatcher};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -114,6 +115,8 @@ struct ActiveScan {
 
 struct App {
     opts: TuiOptions,
+    theme: Theme,
+    theme_watcher: ThemeWatcher,
     tree: Option<DirTree>,
     scanning: Option<ActiveScan>,
     focus: FocusPane,
@@ -143,9 +146,12 @@ impl App {
         cat_state.select(Some(selected_cat_idx));
         let mut item_state = ListState::default();
         item_state.select(Some(0));
+        let (theme_watcher, theme) = ThemeWatcher::new();
 
         let mut app = Self {
             opts,
+            theme,
+            theme_watcher,
             tree: None,
             scanning: None,
             focus: FocusPane::Items,
@@ -825,6 +831,9 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
 
     while !app.should_quit {
         app.poll_scan();
+        if let Some(updated) = app.theme_watcher.poll_reload() {
+            app.theme = updated;
+        }
         app.tick = app.tick.wrapping_add(1);
         terminal.draw(|frame| draw_ui(frame, &mut app))?;
 
@@ -876,7 +885,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, chunks[3], app);
 
     match app.overlay.clone() {
-        Overlay::Help => draw_help_modal(frame, area),
+        Overlay::Help => draw_help_modal(frame, area, &app.theme),
         Overlay::ConfirmBatch { targets, mode } => draw_confirm_modal(frame, area, app, &targets, mode),
         Overlay::None => {}
     }
@@ -884,6 +893,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
 
 fn draw_scanning(frame: &mut Frame, area: Rect, app: &App) {
     const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let t = &app.theme;
     let spin = SPINNER[app.tick % SPINNER.len()];
     let snap = app
         .scanning
@@ -901,20 +911,20 @@ fn draw_scanning(frame: &mut Frame, area: Rect, app: &App) {
     let box_area = centered_rect(60, 9, area);
     let lines = vec![
         Line::from(vec![
-            Span::styled(format!(" {spin} "), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("Scanning filesystem in parallel...", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {spin} "), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Scanning filesystem in parallel...", Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(""),
-        Line::from(format!("   Files: {files}   Dirs: {dirs}   Size: {bytes}")),
-        Line::from(format!("   Elapsed: {elapsed}")),
+        Line::from(Span::styled(format!("   Files: {files}   Dirs: {dirs}   Size: {bytes}"), Style::default().fg(t.fg_file))),
+        Line::from(Span::styled(format!("   Elapsed: {elapsed}"), Style::default().fg(t.fg_file))),
         Line::from(""),
-        Line::from(Span::styled("   Press q or Esc to cancel", Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled("   Press q or Esc to cancel", Style::default().fg(t.fg_muted))),
     ];
-    let p = Paragraph::new(lines).block(
+    let p = Paragraph::new(lines).style(t.modal_style()).block(
         Block::default()
             .title(" scour ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(t.border_active)),
     );
     frame.render_widget(p, box_area);
 }
@@ -923,6 +933,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let Some(tree) = &app.tree else {
         return;
     };
+    let t = &app.theme;
     let (marked_count, marked_bytes) = app.marked_stats();
     let total = tree.disk.total_bytes;
     let used = tree.disk.used_bytes;
@@ -934,48 +945,51 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut top_spans = vec![
-        Span::styled(" scour ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(format!(
-            " {} · {} files in {}",
-            shorten_home(&tree.scan_path, &tree.home_path),
-            format::count(tree.node(tree.root).file_count),
-            format::duration(tree.elapsed),
-        )),
+        Span::styled(" scour ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(
+                " {} · {} files in {}",
+                shorten_home(&tree.scan_path, &tree.home_path),
+                format::count(tree.node(tree.root).file_count),
+                format::duration(tree.elapsed),
+            ),
+            Style::default().fg(t.fg),
+        ),
     ];
     if app.scanning.is_some() {
         top_spans.push(Span::styled(
             "  [RESCANNING...]",
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
         ));
     }
     if app.opts.dry_run {
         top_spans.push(Span::styled(
             "  [DRY-RUN]",
-            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.badge_fg).bg(t.yellow).add_modifier(Modifier::BOLD),
         ));
     }
     if marked_count > 0 {
         top_spans.push(Span::styled(
             format!("  [MARKED: {marked_count} · {}]", format::bytes(marked_bytes)),
-            Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
         ));
     }
 
     let bar_width = area.width.saturating_sub(42).clamp(16, 60) as usize;
     let mut bar_spans = Vec::new();
     if total > 0 {
-        let segments: &[(Category, Color)] = &[
-            (Category::Llm, Color::Magenta),
-            (Category::Caches, Color::Cyan),
-            (Category::Dev, Color::Yellow),
-            (Category::Trash, Color::Red),
-            (Category::Apps, Color::Blue),
-            (Category::Home, Color::Green),
-            (Category::System, Color::DarkGray),
+        let segments = [
+            Category::Llm,
+            Category::Caches,
+            Category::Dev,
+            Category::Trash,
+            Category::Apps,
+            Category::Home,
+            Category::System,
         ];
         let mut used_cols = 0usize;
         let max_used_cols = ((pct / 100.0) * bar_width as f64).round().clamp(0.0, bar_width as f64) as usize;
-        for &(cat, color) in segments {
+        for cat in segments {
             let sz = tree.category_size(cat);
             if sz == 0 || used_cols >= max_used_cols {
                 continue;
@@ -983,36 +997,39 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             let cols = ((sz as f64 / total as f64) * bar_width as f64).round() as usize;
             let cols = cols.min(max_used_cols - used_cols);
             if cols > 0 {
-                bar_spans.push(Span::styled("█".repeat(cols), Style::default().fg(color)));
+                bar_spans.push(Span::styled("█".repeat(cols), Style::default().fg(t.category_color(cat))));
                 used_cols += cols;
             }
         }
         if used_cols < max_used_cols {
             bar_spans.push(Span::styled(
                 "█".repeat(max_used_cols - used_cols),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(t.fg_muted),
             ));
             used_cols = max_used_cols;
         }
         if used_cols < bar_width {
             bar_spans.push(Span::styled(
                 "░".repeat(bar_width - used_cols),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(t.fg_muted),
             ));
         }
         let free_color = if avail < 20 * 1024 * 1024 * 1024 {
-            Color::Red
+            t.red
         } else if avail < 60 * 1024 * 1024 * 1024 {
-            Color::Yellow
+            t.yellow
         } else {
-            Color::Green
+            t.green
         };
-        bar_spans.push(Span::raw(format!(
-            "  {} / {} ({:.0}%) · ",
-            format::bytes(used),
-            format::bytes(total),
-            pct,
-        )));
+        bar_spans.push(Span::styled(
+            format!(
+                "  {} / {} ({:.0}%) · ",
+                format::bytes(used),
+                format::bytes(total),
+                pct,
+            ),
+            Style::default().fg(t.fg_file),
+        ));
         bar_spans.push(Span::styled(
             format!("{} free", format::bytes(avail)),
             Style::default().fg(free_color).add_modifier(Modifier::BOLD),
@@ -1020,15 +1037,15 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let reclaimable = tree.quick_clean_total();
-    bar_spans.push(Span::raw("  │ "));
+    bar_spans.push(Span::styled("  │ ", Style::default().fg(t.fg_muted)));
     bar_spans.push(Span::styled(
         format!("Reclaimable: {}", format::bytes(reclaimable)),
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
     ));
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Style::default().fg(t.border_inactive));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(vec![Line::from(top_spans), Line::from(bar_spans)]), inner);
@@ -1038,6 +1055,7 @@ fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(tree) = &app.tree else {
         return;
     };
+    let t = &app.theme;
     let items: Vec<ListItem> = Category::ALL
         .iter()
         .enumerate()
@@ -1047,14 +1065,14 @@ fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 tree.category_size(cat)
             };
-            let dot_color = category_color(cat);
+            let dot_color = t.category_color(cat);
             let line = Line::from(vec![
-                Span::styled(format!("{} ", i + 1), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{} ", i + 1), Style::default().fg(t.fg_muted)),
                 Span::styled("● ", Style::default().fg(dot_color)),
-                Span::raw(format!("{:<12} ", cat.label())),
+                Span::styled(format!("{:<12} ", cat.label()), Style::default().fg(t.fg)),
                 Span::styled(
                     format!("{:>9}", format::bytes(size)),
-                    Style::default().fg(if size > 0 { Color::White } else { Color::DarkGray }),
+                    Style::default().fg(if size > 0 { t.fg } else { t.fg_muted }),
                 ),
             ]);
             ListItem::new(line)
@@ -1062,9 +1080,9 @@ fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     let border_color = if app.focus == FocusPane::Categories {
-        Color::Cyan
+        t.border_active
     } else {
-        Color::DarkGray
+        t.border_inactive
     };
     let list = List::new(items)
         .block(
@@ -1075,7 +1093,7 @@ fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(35, 50, 68))
+                .bg(t.selection_bg)
                 .add_modifier(Modifier::BOLD),
         );
     frame.render_stateful_widget(list, area, &mut app.cat_state);
@@ -1085,10 +1103,11 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(tree) = &app.tree else {
         return;
     };
+    let t = &app.theme;
     let border_color = if app.focus == FocusPane::Items {
-        Color::Cyan
+        t.border_active
     } else {
-        Color::DarkGray
+        t.border_inactive
     };
 
     let title = if let Some(&dir_id) = app.nav_stack.last() {
@@ -1113,20 +1132,20 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
         let rows: Vec<ListItem> = if tree.system_hints.is_empty() {
             vec![ListItem::new(Line::from(Span::styled(
                 "  No readable system hint paths (or --no-system was used).",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(t.fg_muted),
             )))]
         } else {
             tree.system_hints
                 .iter()
                 .map(|h| {
                     ListItem::new(Line::from(vec![
-                        Span::styled("  LOCK  ", Style::default().fg(Color::Red)),
+                        Span::styled("  LOCK  ", Style::default().fg(t.red)),
                         Span::styled(
                             format!("{:>10}  ", format::bytes(h.size)),
-                            Style::default().fg(Color::Yellow),
+                            Style::default().fg(t.yellow),
                         ),
-                        Span::raw(format!("{:<28} ", h.path.display())),
-                        Span::styled(h.reason.clone(), Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{:<28} ", h.path.display()), Style::default().fg(t.fg)),
+                        Span::styled(h.reason.clone(), Style::default().fg(t.fg_muted)),
                     ]))
                 })
                 .collect()
@@ -1138,7 +1157,7 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(border_color)),
             )
-            .highlight_style(Style::default().bg(Color::Rgb(35, 50, 68)));
+            .highlight_style(Style::default().bg(t.selection_bg));
         frame.render_stateful_widget(list, area, &mut app.item_state);
         return;
     }
@@ -1156,7 +1175,7 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
     let rows: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "  (empty — press h/Esc to go back or f to clear filter)",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(t.fg_muted),
         )))]
     } else {
         visible
@@ -1165,20 +1184,20 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
                 let n = tree.node(id);
                 let is_marked = app.marked.contains(&id);
                 let mark_span = if !n.verdict.is_deletable() {
-                    Span::styled("  · ", Style::default().fg(Color::DarkGray))
+                    Span::styled("  · ", Style::default().fg(t.fg_muted))
                 } else if is_marked {
-                    Span::styled(" [×]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))
+                    Span::styled(" [×]", Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD))
                 } else {
-                    Span::styled(" [ ]", Style::default().fg(Color::DarkGray))
+                    Span::styled(" [ ]", Style::default().fg(t.fg_muted))
                 };
 
                 let size_str = format!("{:>9}", format::bytes(n.size));
                 let size_color = if n.size >= 1024 * 1024 * 1024 {
-                    Color::LightRed
+                    t.bright_red
                 } else if n.size >= 100 * 1024 * 1024 {
-                    Color::Yellow
+                    t.yellow
                 } else {
-                    Color::White
+                    t.fg
                 };
 
                 let bar_cols = 8usize;
@@ -1200,15 +1219,15 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
                 let truncated = truncate_middle(&display_name, name_width);
 
                 let tag = n.verdict.tag();
-                let tag_style = verdict_style(n.verdict);
+                let tag_style = t.verdict_style(n.verdict);
                 let age = format::short_age(n.mtime_secs, tree.now_secs);
 
                 let name_style = if is_marked {
-                    Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+                    Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD)
                 } else if n.is_dir {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(t.fg)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(t.fg_file)
                 };
 
                 ListItem::new(Line::from(vec![
@@ -1216,13 +1235,13 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
                     Span::raw(" "),
                     Span::styled(size_str, Style::default().fg(size_color)),
                     Span::raw(" "),
-                    Span::styled(bar, Style::default().fg(verdict_color(n.verdict))),
+                    Span::styled(bar, Style::default().fg(t.verdict_color(n.verdict))),
                     Span::raw(" "),
                     Span::styled(format!("{truncated:<name_width$}"), name_style),
                     Span::raw(" "),
                     Span::styled(format!("{tag:<6}"), tag_style),
                     Span::raw(" "),
-                    Span::styled(format!("{age:>5}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{age:>5}"), Style::default().fg(t.fg_muted)),
                 ]))
             })
             .collect()
@@ -1237,7 +1256,7 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
         )
         .highlight_style(
             Style::default()
-                .bg(Color::Rgb(35, 50, 68))
+                .bg(t.selection_bg)
                 .add_modifier(Modifier::BOLD),
         );
     frame.render_stateful_widget(list, area, &mut app.item_state);
@@ -1247,12 +1266,13 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
     let Some(tree) = &app.tree else {
         return;
     };
+    let t = &app.theme;
 
     let line1 = if let Some(flash) = app.active_flash() {
         let style = if flash.is_error {
-            Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+            Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
+            Style::default().fg(t.bright_green).add_modifier(Modifier::BOLD)
         };
         Line::from(Span::styled(format!(" {}", flash.text), style))
     } else if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
@@ -1261,15 +1281,15 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
             let n = tree.node(id);
             let short = shorten_home(&n.path, &tree.home_path);
             let mut spans = vec![
-                Span::styled(format!(" {short}"), Style::default().fg(Color::White)),
+                Span::styled(format!(" {short}"), Style::default().fg(t.fg)),
                 Span::styled(
                     format!(" ({} files)", format::count(n.file_count)),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(t.fg_muted),
                 ),
             ];
             if !n.reason.is_empty() {
-                spans.push(Span::raw(" · "));
-                spans.push(Span::styled(n.reason.clone(), verdict_style(n.verdict)));
+                spans.push(Span::styled(" · ", Style::default().fg(t.fg_muted)));
+                spans.push(Span::styled(n.reason.clone(), t.verdict_style(n.verdict)));
             }
             Line::from(spans)
         } else {
@@ -1279,7 +1299,7 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
         let cat = app.current_category();
         Line::from(Span::styled(
             format!(" {}: {}", cat.label(), cat.subtitle()),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(t.fg_file),
         ))
     };
 
@@ -1288,11 +1308,11 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
         if let Some(id) = app.selected_node(&visible) {
             if let Some(c) = tree.find_culprit(id, is_whole_unit) {
                 Line::from(vec![
-                    Span::styled(" └ Culprit: ", Style::default().fg(Color::Yellow)),
-                    Span::styled(c.relative, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                    Span::raw(format!("  {} ({}%)", format::bytes(c.size), c.share_pct)),
+                    Span::styled(" └ Culprit: ", Style::default().fg(t.yellow)),
+                    Span::styled(c.relative, Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("  {} ({}%)", format::bytes(c.size), c.share_pct), Style::default().fg(t.fg_file)),
                     Span::raw("  "),
-                    Span::styled("[g] jump straight there", Style::default().fg(Color::Cyan)),
+                    Span::styled("[g] jump straight there", Style::default().fg(t.accent)),
                 ])
             } else {
                 let n = tree.node(id);
@@ -1304,12 +1324,12 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
                     };
                     Line::from(Span::styled(
                         format!("   D / Alt+d: {act}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.fg_muted),
                     ))
                 } else {
                     Line::from(Span::styled(
                         "   Protected item — press Enter to open and inspect cleanable items inside",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.fg_muted),
                     ))
                 }
             }
@@ -1324,11 +1344,12 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
     if app.search_active {
         let p = Paragraph::new(Line::from(vec![
-            Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(format!(" {}_", app.search_query)),
-            Span::styled("   [Enter] apply  [Esc] clear", Style::default().fg(Color::DarkGray)),
+            Span::styled(" / ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {}_", app.search_query), Style::default().fg(t.fg)),
+            Span::styled("   [Enter] apply  [Esc] clear", Style::default().fg(t.fg_muted)),
         ]));
         frame.render_widget(p, area);
         return;
@@ -1339,30 +1360,34 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled(
                 format!(" {marked_count} marked ({}) ", format::bytes(marked_bytes)),
-                Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  [x] review & delete  [u] clear marks  [Space] toggle  [D/Alt+d] delete now  [?] help"),
+            Span::styled(
+                "  [x] review & delete  [u] clear marks  [Space] toggle  [D/Alt+d] delete now  [?] help",
+                Style::default().fg(t.fg_file),
+            ),
         ])
     } else {
+        let label = Style::default().fg(t.fg_file);
         Line::from(vec![
-            Span::styled(" [Space/m]", Style::default().fg(Color::Cyan)),
-            Span::raw(" mark "),
-            Span::styled("[M]", Style::default().fg(Color::Cyan)),
-            Span::raw(" mark all junk "),
-            Span::styled("[x]", Style::default().fg(Color::Cyan)),
-            Span::raw(" delete marked "),
-            Span::styled("[D/Alt+d]", Style::default().fg(Color::LightRed)),
-            Span::raw(" delete now "),
-            Span::styled("[g]", Style::default().fg(Color::Yellow)),
-            Span::raw(" culprit "),
-            Span::styled("[f]", Style::default().fg(Color::Cyan)),
-            Span::raw(" filter "),
-            Span::styled("[/]", Style::default().fg(Color::Cyan)),
-            Span::raw(" search "),
-            Span::styled("[?]", Style::default().fg(Color::Cyan)),
-            Span::raw(" help "),
-            Span::styled("[q]", Style::default().fg(Color::Cyan)),
-            Span::raw(" quit"),
+            Span::styled(" [Space/m]", Style::default().fg(t.accent)),
+            Span::styled(" mark ", label),
+            Span::styled("[M]", Style::default().fg(t.accent)),
+            Span::styled(" mark all junk ", label),
+            Span::styled("[x]", Style::default().fg(t.accent)),
+            Span::styled(" delete marked ", label),
+            Span::styled("[D/Alt+d]", Style::default().fg(t.bright_red)),
+            Span::styled(" delete now ", label),
+            Span::styled("[g]", Style::default().fg(t.yellow)),
+            Span::styled(" culprit ", label),
+            Span::styled("[f]", Style::default().fg(t.accent)),
+            Span::styled(" filter ", label),
+            Span::styled("[/]", Style::default().fg(t.accent)),
+            Span::styled(" search ", label),
+            Span::styled("[?]", Style::default().fg(t.accent)),
+            Span::styled(" help ", label),
+            Span::styled("[q]", Style::default().fg(t.accent)),
+            Span::styled(" quit", label),
         ])
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -1378,6 +1403,7 @@ fn draw_confirm_modal(
     let Some(tree) = &app.tree else {
         return;
     };
+    let t = &app.theme;
     let total_bytes: u64 = targets.iter().map(|&id| tree.node(id).size).sum();
     let mode_label = match mode {
         DeleteMode::Smart => "Smart (permanent for LLM/cache/junk, Trash for other files)",
@@ -1389,60 +1415,68 @@ fn draw_confirm_modal(
         Line::from(vec![
             Span::styled(
                 if app.opts.dry_run { " [DRY-RUN] " } else { " Confirm deletion " },
-                Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(
-                "  {} item(s) · {}",
-                targets.len(),
-                format::bytes(total_bytes)
-            )),
+            Span::styled(
+                format!(
+                    "  {} item(s) · {}",
+                    targets.len(),
+                    format::bytes(total_bytes)
+                ),
+                Style::default().fg(t.fg),
+            ),
         ]),
-        Line::from(Span::styled(format!(" Mode: {mode_label}"), Style::default().fg(Color::Yellow))),
+        Line::from(Span::styled(format!(" Mode: {mode_label}"), Style::default().fg(t.yellow))),
         Line::from(""),
     ];
 
     for &id in targets.iter().take(10) {
         let n = tree.node(id);
         let act = match effective_action(tree, id, mode) {
-            EffectiveAction::Permanent => ("PERM ", Color::LightRed),
-            EffectiveAction::Trash => ("TRASH", Color::Yellow),
+            EffectiveAction::Permanent => ("PERM ", t.bright_red),
+            EffectiveAction::Trash => ("TRASH", t.yellow),
         };
         lines.push(Line::from(vec![
             Span::styled(format!("  {} ", act.0), Style::default().fg(act.1)),
-            Span::styled(format!("{:>9}  ", format::bytes(n.size)), Style::default().fg(Color::White)),
-            Span::raw(shorten_home(&n.path, &tree.home_path)),
+            Span::styled(format!("{:>9}  ", format::bytes(n.size)), Style::default().fg(t.fg)),
+            Span::styled(shorten_home(&n.path, &tree.home_path), Style::default().fg(t.fg_file)),
         ]));
     }
     if targets.len() > 10 {
         lines.push(Line::from(Span::styled(
             format!("  ... and {} more item(s)", targets.len() - 10),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(t.fg_muted),
         )));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(" [y/Enter] Confirm ", Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD)),
-        Span::raw("  [p] Permanent  [t] Trash  [a] Smart  [Esc/n] Cancel"),
+        Span::styled(" [y/Enter] Confirm ", Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD)),
+        Span::styled("  [p] Permanent  [t] Trash  [a] Smart  [Esc/n] Cancel", Style::default().fg(t.fg_file)),
     ]));
 
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
     let modal = centered_rect(76, h, area);
     frame.render_widget(Clear, modal);
     let widget = Paragraph::new(lines)
+        .style(t.modal_style())
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .title(" Review Marked Deletions ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::LightRed)),
+                .border_style(Style::default().fg(t.bright_red)),
         );
     frame.render_widget(widget, modal);
 }
 
-fn draw_help_modal(frame: &mut Frame, area: Rect) {
+fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
+    let title = match &t.name {
+        Some(name) if t.is_omarchy => format!(" scour — Keybindings (Omarchy: {name}) "),
+        _ => " scour — Keybindings ".to_string(),
+    };
     let lines = vec![
-        Line::from(Span::styled(" Navigation", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(" Navigation", Style::default().fg(t.accent).add_modifier(Modifier::BOLD))),
         Line::from("  j/k or ↑/↓        Move cursor          PgUp/PgDn, Ctrl+u/d  Page"),
         Line::from("  Enter / l / →     Open folder/cat      h / ← / Esc / Bksp   Go up"),
         Line::from("  Tab               Switch pane          1-9                  Jump to category"),
@@ -1450,7 +1484,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
         Line::from("  /                 Live search          f / s                Filter / Sort"),
         Line::from("  r                 Rescan disk          q / Ctrl+c           Quit"),
         Line::from(""),
-        Line::from(Span::styled(" Marking & Deletion", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(" Marking & Deletion", Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD))),
         Line::from("  Space             Toggle mark & move down"),
         Line::from("  m                 Toggle mark in place"),
         Line::from("  M (Shift+m)       Mark all visible reclaimable (llm/cache/junk)"),
@@ -1459,19 +1493,19 @@ fn draw_help_modal(frame: &mut Frame, area: Rect) {
         Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (smart mode)"),
         Line::from("  Shift+Del / Alt+D Permanent delete RIGHT AWAY (bypasses Trash)"),
         Line::from(""),
-        Line::from(Span::styled(" Safety", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(" Safety", Style::default().fg(t.green).add_modifier(Modifier::BOLD))),
         Line::from("  LLM/cache/junk/Trash delete permanently to free disk immediately."),
         Line::from("  Regular files move to Trash by default. Credentials, SSH, GPG & OS dirs are locked."),
         Line::from(""),
-        Line::from(Span::styled(" Press Esc, Enter, or ? to close", Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(" Press Esc, Enter, or ? to close", Style::default().fg(t.fg_muted))),
     ];
     let modal = centered_rect(78, 22, area);
     frame.render_widget(Clear, modal);
-    let p = Paragraph::new(lines).block(
+    let p = Paragraph::new(lines).style(t.modal_style()).block(
         Block::default()
-            .title(" scour — Keybindings ")
+            .title(title)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(t.border_active)),
     );
     frame.render_widget(p, modal);
 }
@@ -1482,42 +1516,6 @@ fn centered_rect(max_w: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect { x, y, width: w, height: h }
-}
-
-fn category_color(cat: Category) -> Color {
-    match cat {
-        Category::QuickClean => Color::LightCyan,
-        Category::Llm => Color::Magenta,
-        Category::Caches => Color::Cyan,
-        Category::Dev => Color::Yellow,
-        Category::Trash => Color::Red,
-        Category::Downloads => Color::LightBlue,
-        Category::Apps => Color::Blue,
-        Category::Home => Color::Green,
-        Category::System => Color::DarkGray,
-    }
-}
-
-fn verdict_color(v: Verdict) -> Color {
-    match v {
-        Verdict::Llm => Color::Magenta,
-        Verdict::Cache => Color::Cyan,
-        Verdict::Junk => Color::Yellow,
-        Verdict::Unused => Color::Blue,
-        Verdict::System | Verdict::Protected => Color::Red,
-        Verdict::Yours => Color::DarkGray,
-    }
-}
-
-fn verdict_style(v: Verdict) -> Style {
-    match v {
-        Verdict::Llm => Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-        Verdict::Cache => Style::default().fg(Color::Cyan),
-        Verdict::Junk => Style::default().fg(Color::Yellow),
-        Verdict::Unused => Style::default().fg(Color::LightBlue),
-        Verdict::System | Verdict::Protected => Style::default().fg(Color::Red),
-        Verdict::Yours => Style::default().fg(Color::DarkGray),
-    }
 }
 
 fn truncate_middle(s: &str, max_chars: usize) -> String {
