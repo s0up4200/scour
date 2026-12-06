@@ -1,0 +1,386 @@
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    QuickClean,
+    Llm,
+    Caches,
+    Dev,
+    Trash,
+    Downloads,
+    Apps,
+    Home,
+    System,
+}
+
+impl Category {
+    pub const ALL: [Category; 9] = [
+        Category::QuickClean,
+        Category::Llm,
+        Category::Caches,
+        Category::Dev,
+        Category::Trash,
+        Category::Downloads,
+        Category::Apps,
+        Category::Home,
+        Category::System,
+    ];
+
+    pub const DISJOINT: [Category; 8] = [
+        Category::Llm,
+        Category::Caches,
+        Category::Dev,
+        Category::Trash,
+        Category::Downloads,
+        Category::Apps,
+        Category::Home,
+        Category::System,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::QuickClean => "Quick Clean",
+            Category::Llm => "LLM & Agents",
+            Category::Caches => "Caches",
+            Category::Dev => "Dev & Builds",
+            Category::Trash => "Trash",
+            Category::Downloads => "Downloads",
+            Category::Apps => "Apps & Data",
+            Category::Home => "Home & Repos",
+            Category::System => "System",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Category::QuickClean => "Safe LLM leftovers, caches & build junk",
+            Category::Llm => "Agent scratch, sessions, models & LLM caches",
+            Category::Caches => "App, package manager & browser caches",
+            Category::Dev => "Toolchains, cargo, go & build outputs",
+            Category::Trash => "Items in Trash (permanent delete frees space)",
+            Category::Downloads => "Downloaded installers & archives",
+            Category::Apps => "Local app data & configuration",
+            Category::Home => "Repositories, documents & personal files",
+            Category::System => "OS packages, logs & images (read-only)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Llm,
+    Cache,
+    Junk,
+    Unused,
+    System,
+    Protected,
+    Yours,
+}
+
+impl Verdict {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Verdict::Llm => "llm",
+            Verdict::Cache => "cache",
+            Verdict::Junk => "junk",
+            Verdict::Unused => "unused",
+            Verdict::System => "system",
+            Verdict::Protected => "locked",
+            Verdict::Yours => "",
+        }
+    }
+
+    pub fn is_reclaimable(self) -> bool {
+        matches!(self, Verdict::Llm | Verdict::Cache | Verdict::Junk)
+    }
+
+    pub fn is_deletable(self) -> bool {
+        !matches!(self, Verdict::System | Verdict::Protected)
+    }
+
+    pub fn prefers_permanent_delete(self) -> bool {
+        matches!(self, Verdict::Llm | Verdict::Cache | Verdict::Junk)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub usize);
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub file_count: u64,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub mtime_secs: i64,
+    pub category: Category,
+    pub verdict: Verdict,
+    pub reason: String,
+    pub children: Vec<NodeId>,
+    pub summarized: bool,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Culprit {
+    pub path: PathBuf,
+    pub relative: String,
+    pub size: u64,
+    pub share_pct: u8,
+    pub verdict: Verdict,
+    pub reason: String,
+    #[serde(skip)]
+    pub node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct DiskStats {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemHint {
+    pub path: PathBuf,
+    pub size: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirTree {
+    pub root: NodeId,
+    pub scan_path: PathBuf,
+    pub home_path: PathBuf,
+    pub single_path_mode: bool,
+    pub nodes: Vec<Node>,
+    pub category_roots: Vec<(Category, Vec<NodeId>)>,
+    pub quick_clean: Vec<NodeId>,
+    pub system_hints: Vec<SystemHint>,
+    pub disk: DiskStats,
+    pub elapsed: Duration,
+    pub skipped_entries: u64,
+    pub now_secs: i64,
+}
+
+impl DirTree {
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0]
+    }
+
+    pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.0]
+    }
+
+    pub fn active_children(&self, id: NodeId) -> Vec<NodeId> {
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .filter(|&cid| !self.nodes[cid.0].deleted)
+            .collect()
+    }
+
+    pub fn category_items(&self, cat: Category) -> Vec<NodeId> {
+        if cat == Category::QuickClean {
+            return self
+                .quick_clean
+                .iter()
+                .copied()
+                .filter(|&id| !self.nodes[id.0].deleted && self.nodes[id.0].size > 0)
+                .collect();
+        }
+        self.category_roots
+            .iter()
+            .find(|(c, _)| *c == cat)
+            .map(|(_, ids)| {
+                ids.iter()
+                    .copied()
+                    .filter(|&id| !self.nodes[id.0].deleted)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn category_size(&self, cat: Category) -> u64 {
+        if cat == Category::System {
+            let hints_sum: u64 = self.system_hints.iter().map(|h| h.size).sum();
+            let home_measured: u64 = Category::DISJOINT
+                .iter()
+                .filter(|&&c| c != Category::System)
+                .map(|&c| self.category_size(c))
+                .sum();
+            let remainder = self.disk.used_bytes.saturating_sub(home_measured);
+            return remainder.max(hints_sum);
+        }
+        self.category_items(cat)
+            .into_iter()
+            .map(|id| self.nodes[id.0].size)
+            .sum()
+    }
+
+    pub fn quick_clean_total(&self) -> u64 {
+        self.category_items(Category::QuickClean)
+            .into_iter()
+            .map(|id| self.nodes[id.0].size)
+            .sum()
+    }
+
+    pub fn find_culprit(&self, id: NodeId, is_whole: impl Fn(&std::path::Path) -> bool) -> Option<Culprit> {
+        let start = self.node(id);
+        if !start.is_dir || start.size == 0 || start.deleted || is_whole(&start.path) {
+            return None;
+        }
+        let mut current = id;
+        let mut depth = 0usize;
+        while depth < 12 {
+            let node = self.node(current);
+            if !node.is_dir || node.size == 0 {
+                break;
+            }
+            if depth > 0 && is_whole(&node.path) {
+                break;
+            }
+            let biggest = node
+                .children
+                .iter()
+                .copied()
+                .filter(|&cid| !self.nodes[cid.0].deleted)
+                .max_by_key(|&cid| self.nodes[cid.0].size);
+            let Some(next) = biggest else {
+                break;
+            };
+            let next_node = self.node(next);
+            if next_node.size.saturating_mul(100) <= node.size.saturating_mul(50) {
+                break;
+            }
+            current = next;
+            depth += 1;
+        }
+        if current == id {
+            return None;
+        }
+        let target = self.node(current);
+        let share_pct = ((target.size as u128 * 100) / start.size.max(1) as u128).min(100) as u8;
+        let relative = target
+            .path
+            .strip_prefix(&start.path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| target.name.clone());
+        let relative = if target.is_dir && !relative.ends_with('/') {
+            format!("{relative}/")
+        } else {
+            relative
+        };
+        Some(Culprit {
+            path: target.path.clone(),
+            relative,
+            size: target.size,
+            share_pct,
+            verdict: target.verdict,
+            reason: target.reason.clone(),
+            node_id: Some(current),
+        })
+    }
+
+    pub fn mark_node_deleted(&mut self, id: NodeId) -> u64 {
+        if self.nodes[id.0].deleted {
+            return 0;
+        }
+        let freed_size = self.nodes[id.0].size;
+        let freed_files = self.nodes[id.0].file_count;
+        self.mark_subtree_deleted(id);
+
+        let mut cursor = self.nodes[id.0].parent;
+        while let Some(pid) = cursor {
+            let parent = &mut self.nodes[pid.0];
+            parent.size = parent.size.saturating_sub(freed_size);
+            parent.file_count = parent.file_count.saturating_sub(freed_files);
+            cursor = parent.parent;
+        }
+
+        if let Some(pid) = self.nodes[id.0].parent {
+            let mut kids = std::mem::take(&mut self.nodes[pid.0].children);
+            kids.retain(|&cid| !self.nodes[cid.0].deleted);
+            kids.sort_unstable_by(|a, b| self.nodes[b.0].size.cmp(&self.nodes[a.0].size));
+            self.nodes[pid.0].children = kids;
+        }
+        freed_size
+    }
+
+    fn mark_subtree_deleted(&mut self, id: NodeId) {
+        let mut stack = vec![id];
+        while let Some(curr) = stack.pop() {
+            if self.nodes[curr.0].deleted {
+                continue;
+            }
+            self.nodes[curr.0].deleted = true;
+            let children = self.nodes[curr.0].children.clone();
+            stack.extend(children);
+        }
+    }
+}
+
+pub struct ScanProgress {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+    pub skipped: AtomicU64,
+    pub cancelled: AtomicBool,
+    pub started_at: Instant,
+}
+
+impl ScanProgress {
+    pub fn new() -> Self {
+        Self {
+            files: AtomicU64::new(0),
+            dirs: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn snapshot(&self) -> ScanSnapshot {
+        ScanSnapshot {
+            files: self.files.load(Ordering::Relaxed),
+            dirs: self.dirs.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            elapsed: self.started_at.elapsed(),
+        }
+    }
+}
+
+impl Default for ScanProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScanSnapshot {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub skipped: u64,
+    pub elapsed: Duration,
+}

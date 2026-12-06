@@ -1,0 +1,93 @@
+#![forbid(unsafe_code)]
+
+use clap::Parser;
+use scour::model::{Category, ScanProgress};
+use scour::plain::{self, PlainOptions};
+use scour::scanner::{ScanOptions, scan};
+use scour::tui::{self, TuiOptions};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "scour",
+    version,
+    about = "Fast safe-Rust disk analyzer & cleaner for caches and LLM leftovers"
+)]
+struct Cli {
+    #[arg(value_name = "PATH", help = "Optional directory to scan instead of $HOME")]
+    path: Option<PathBuf>,
+
+    #[arg(short = 'p', long = "plain", help = "Print a concise CLI summary and exit")]
+    plain: bool,
+
+    #[arg(long = "json", help = "Print the summary as JSON and exit")]
+    json: bool,
+
+    #[arg(short = 'n', long = "dry-run", help = "Simulate deletions without touching disk")]
+    dry_run: bool,
+
+    #[arg(long = "llm", help = "Focus on LLM & agent leftovers")]
+    llm: bool,
+
+    #[arg(long = "caches", help = "Focus on caches")]
+    caches: bool,
+
+    #[arg(long = "no-system", help = "Skip scanning read-only system hint paths")]
+    no_system: bool,
+
+    #[arg(long = "top", default_value_t = 20, help = "Number of rows shown in --plain/--json")]
+    top: usize,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let focus = if cli.llm {
+        Some(Category::Llm)
+    } else if cli.caches {
+        Some(Category::Caches)
+    } else {
+        None
+    };
+
+    let scan_opts = ScanOptions {
+        path: cli.path,
+        include_system: !cli.no_system,
+    };
+
+    if cli.json || cli.plain || !std::io::stdout().is_terminal() {
+        let progress = Arc::new(ScanProgress::new());
+        let tree = scan(&scan_opts, progress);
+        let opts = PlainOptions {
+            focus,
+            top: cli.top,
+            color: std::io::stdout().is_terminal(),
+        };
+        if cli.json {
+            match plain::render_json(&tree, opts) {
+                Ok(text) => println!("{text}"),
+                Err(err) => {
+                    eprintln!("scour: json error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            plain::print_plain(&tree, opts);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let tui_opts = TuiOptions {
+        scan: scan_opts,
+        initial_category: focus,
+        dry_run: cli.dry_run,
+    };
+
+    if let Err(err) = tui::run(tui_opts) {
+        eprintln!("scour: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

@@ -1,0 +1,1542 @@
+use crate::classify::is_whole_unit;
+use crate::delete::{DeleteMode, DeleteSummary, EffectiveAction, collapse_nested, delete_nodes, effective_action};
+use crate::format::{self, shorten_home};
+use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
+use crate::scanner::{ScanOptions, expand_summarized_node, scan};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+use std::collections::HashSet;
+use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct TuiOptions {
+    pub scan: ScanOptions,
+    pub initial_category: Option<Category>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Categories,
+    Items,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    All,
+    Reclaimable,
+    LlmAndCaches,
+}
+
+impl FilterMode {
+    fn next(self) -> Self {
+        match self {
+            FilterMode::All => FilterMode::Reclaimable,
+            FilterMode::Reclaimable => FilterMode::LlmAndCaches,
+            FilterMode::LlmAndCaches => FilterMode::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            FilterMode::All => "all",
+            FilterMode::Reclaimable => "reclaimable",
+            FilterMode::LlmAndCaches => "llm+cache",
+        }
+    }
+
+    fn matches(self, v: Verdict) -> bool {
+        match self {
+            FilterMode::All => true,
+            FilterMode::Reclaimable => v.is_reclaimable() || v == Verdict::Unused,
+            FilterMode::LlmAndCaches => matches!(v, Verdict::Llm | Verdict::Cache),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Size,
+    Age,
+    Name,
+}
+
+impl SortMode {
+    fn next(self) -> Self {
+        match self {
+            SortMode::Size => SortMode::Age,
+            SortMode::Age => SortMode::Name,
+            SortMode::Name => SortMode::Size,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortMode::Size => "size",
+            SortMode::Age => "age",
+            SortMode::Name => "name",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Overlay {
+    None,
+    Help,
+    ConfirmBatch {
+        targets: Vec<NodeId>,
+        mode: DeleteMode,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FlashMessage {
+    text: String,
+    is_error: bool,
+    until: Instant,
+}
+
+struct ActiveScan {
+    progress: Arc<ScanProgress>,
+    rx: Receiver<DirTree>,
+}
+
+struct App {
+    opts: TuiOptions,
+    tree: Option<DirTree>,
+    scanning: Option<ActiveScan>,
+    focus: FocusPane,
+    selected_cat_idx: usize,
+    nav_stack: Vec<NodeId>,
+    item_state: ListState,
+    cat_state: ListState,
+    marked: HashSet<NodeId>,
+    filter: FilterMode,
+    sort: SortMode,
+    search_active: bool,
+    search_query: String,
+    overlay: Overlay,
+    flash: Option<FlashMessage>,
+    tick: usize,
+    should_quit: bool,
+}
+
+impl App {
+    fn new(opts: TuiOptions) -> Self {
+        let initial_cat = opts.initial_category.unwrap_or(Category::QuickClean);
+        let selected_cat_idx = Category::ALL
+            .iter()
+            .position(|&c| c == initial_cat)
+            .unwrap_or(0);
+        let mut cat_state = ListState::default();
+        cat_state.select(Some(selected_cat_idx));
+        let mut item_state = ListState::default();
+        item_state.select(Some(0));
+
+        let mut app = Self {
+            opts,
+            tree: None,
+            scanning: None,
+            focus: FocusPane::Items,
+            selected_cat_idx,
+            nav_stack: Vec::new(),
+            item_state,
+            cat_state,
+            marked: HashSet::new(),
+            filter: FilterMode::All,
+            sort: SortMode::Size,
+            search_active: false,
+            search_query: String::new(),
+            overlay: Overlay::None,
+            flash: None,
+            tick: 0,
+            should_quit: false,
+        };
+        app.start_scan();
+        app
+    }
+
+    fn start_scan(&mut self) {
+        if let Some(prev) = &self.scanning {
+            prev.progress.cancel();
+        }
+        let progress = Arc::new(ScanProgress::new());
+        let progress_bg = Arc::clone(&progress);
+        let scan_opts = self.opts.scan.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let tree = scan(&scan_opts, progress_bg);
+            let _ = tx.send(tree);
+        });
+        self.scanning = Some(ActiveScan { progress, rx });
+    }
+
+    fn poll_scan(&mut self) {
+        let finished = if let Some(active) = &self.scanning {
+            active.rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(tree) = finished {
+            let single = tree.single_path_mode;
+            let root = tree.root;
+            let elapsed = tree.elapsed;
+            let count = tree.node(root).file_count;
+            self.tree = Some(tree);
+            self.scanning = None;
+            self.marked.clear();
+            self.nav_stack.clear();
+            if single {
+                self.nav_stack.push(root);
+                self.focus = FocusPane::Items;
+            } else if self.opts.initial_category.is_none()
+                && self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|t| t.category_items(Category::QuickClean).is_empty())
+            {
+                self.selected_cat_idx = 1;
+                self.cat_state.select(Some(1));
+            }
+            self.item_state.select(Some(0));
+            self.set_flash(
+                format!(
+                    "Scanned {} files in {}",
+                    format::count(count),
+                    format::duration(elapsed)
+                ),
+                false,
+                Duration::from_secs(4),
+            );
+        }
+    }
+
+    fn current_category(&self) -> Category {
+        Category::ALL[self.selected_cat_idx]
+    }
+
+    fn visible_nodes(&self) -> Vec<NodeId> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let mut ids = if let Some(&dir_id) = self.nav_stack.last() {
+            tree.active_children(dir_id)
+        } else if self.current_category() == Category::System {
+            Vec::new()
+        } else {
+            tree.category_items(self.current_category())
+        };
+
+        if self.filter != FilterMode::All {
+            ids.retain(|&id| self.filter.matches(tree.node(id).verdict));
+        }
+
+        if !self.search_query.is_empty() {
+            let q = self.search_query.to_ascii_lowercase();
+            ids.retain(|&id| {
+                let n = tree.node(id);
+                n.name.to_ascii_lowercase().contains(&q)
+                    || n.path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                    || n.reason.to_ascii_lowercase().contains(&q)
+            });
+        }
+
+        match self.sort {
+            SortMode::Size => {
+                ids.sort_unstable_by(|a, b| tree.node(*b).size.cmp(&tree.node(*a).size));
+            }
+            SortMode::Age => {
+                ids.sort_unstable_by(|a, b| {
+                    tree.node(*a)
+                        .mtime_secs
+                        .cmp(&tree.node(*b).mtime_secs)
+                        .then_with(|| tree.node(*b).size.cmp(&tree.node(*a).size))
+                });
+            }
+            SortMode::Name => {
+                ids.sort_unstable_by(|a, b| {
+                    tree.node(*a)
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&tree.node(*b).name.to_ascii_lowercase())
+                });
+            }
+        }
+        ids
+    }
+
+    fn selected_node(&self, visible: &[NodeId]) -> Option<NodeId> {
+        let idx = self.item_state.selected()?;
+        visible.get(idx).copied()
+    }
+
+    fn clamp_item_selection(&mut self, len: usize) {
+        if len == 0 {
+            self.item_state.select(None);
+        } else {
+            let curr = self.item_state.selected().unwrap_or(0);
+            self.item_state.select(Some(curr.min(len - 1)));
+        }
+    }
+
+    fn set_flash(&mut self, text: String, is_error: bool, ttl: Duration) {
+        self.flash = Some(FlashMessage {
+            text,
+            is_error,
+            until: Instant::now() + ttl,
+        });
+    }
+
+    fn active_flash(&self) -> Option<&FlashMessage> {
+        self.flash.as_ref().filter(|f| Instant::now() < f.until)
+    }
+
+    fn marked_stats(&self) -> (usize, u64) {
+        let Some(tree) = &self.tree else {
+            return (0, 0);
+        };
+        let ids: Vec<NodeId> = self
+            .marked
+            .iter()
+            .copied()
+            .filter(|&id| !tree.node(id).deleted)
+            .collect();
+        let collapsed = collapse_nested(tree, &ids);
+        let bytes: u64 = collapsed.iter().map(|&id| tree.node(id).size).sum();
+        (collapsed.len(), bytes)
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if let Some(active) = &self.scanning {
+                active.progress.cancel();
+            }
+            self.should_quit = true;
+            return;
+        }
+
+        if self.tree.is_none() {
+            if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                if let Some(active) = &self.scanning {
+                    active.progress.cancel();
+                }
+                self.should_quit = true;
+            }
+            return;
+        }
+
+        if self.search_active {
+            self.handle_search_key(key);
+            return;
+        }
+
+        match self.overlay.clone() {
+            Overlay::Help => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                    self.overlay = Overlay::None;
+                }
+                return;
+            }
+            Overlay::ConfirmBatch { targets, mode } => {
+                self.handle_confirm_key(key, targets, mode);
+                return;
+            }
+            Overlay::None => {}
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.delete_highlighted_now(DeleteMode::Smart);
+                    return;
+                }
+                KeyCode::Char('D') => {
+                    self.delete_highlighted_now(DeleteMode::Permanent);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Delete | KeyCode::Backspace)
+        {
+            self.delete_highlighted_now(DeleteMode::Permanent);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    FocusPane::Categories => FocusPane::Items,
+                    FocusPane::Items => FocusPane::Categories,
+                };
+            }
+            KeyCode::Char('r') => {
+                self.start_scan();
+                self.set_flash("Rescanning...".to_string(), false, Duration::from_secs(2));
+            }
+            KeyCode::Char('/') => {
+                self.search_active = true;
+                self.focus = FocusPane::Items;
+            }
+            KeyCode::Char('f') => {
+                self.filter = self.filter.next();
+                self.item_state.select(Some(0));
+                self.set_flash(
+                    format!("Filter: {}", self.filter.label()),
+                    false,
+                    Duration::from_secs(2),
+                );
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.item_state.select(Some(0));
+                self.set_flash(
+                    format!("Sort: {}", self.sort.label()),
+                    false,
+                    Duration::from_secs(2),
+                );
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < Category::ALL.len() {
+                    self.select_category(idx);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::PageUp => self.move_cursor(-15),
+            KeyCode::PageDown => self.move_cursor(15),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.move_cursor(-15),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => self.move_cursor(15),
+            KeyCode::Home => self.jump_edge(true),
+            KeyCode::End | KeyCode::Char('G') => self.jump_edge(false),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter_selection(),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Esc => self.go_back(),
+            KeyCode::Char(' ') => self.toggle_mark_current(true),
+            KeyCode::Char('m') => self.toggle_mark_current(false),
+            KeyCode::Char('M') => self.mark_all_visible_reclaimable(),
+            KeyCode::Char('u') => {
+                let n = self.marked.len();
+                self.marked.clear();
+                if n > 0 {
+                    self.set_flash(format!("Cleared {n} mark(s)"), false, Duration::from_secs(2));
+                }
+            }
+            KeyCode::Char('x') => self.open_batch_confirm(),
+            KeyCode::Char('D') => self.delete_highlighted_now(DeleteMode::Smart),
+            KeyCode::Char('g') => self.jump_to_culprit(),
+            _ => {}
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_query.clear();
+                self.search_active = false;
+                self.item_state.select(Some(0));
+            }
+            KeyCode::Enter => {
+                self.search_active = false;
+                let len = self.visible_nodes().len();
+                self.clamp_item_selection(len);
+            }
+            KeyCode::Backspace => {
+                self.search_query.pop();
+                self.item_state.select(Some(0));
+            }
+            KeyCode::Char(c) => {
+                self.search_query.push(c);
+                self.item_state.select(Some(0));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_key(&mut self, key: KeyEvent, targets: Vec<NodeId>, mode: DeleteMode) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Char('p') => {
+                self.overlay = Overlay::ConfirmBatch {
+                    targets,
+                    mode: DeleteMode::Permanent,
+                };
+            }
+            KeyCode::Char('t') => {
+                self.overlay = Overlay::ConfirmBatch {
+                    targets,
+                    mode: DeleteMode::Trash,
+                };
+            }
+            KeyCode::Char('a') => {
+                self.overlay = Overlay::ConfirmBatch {
+                    targets,
+                    mode: DeleteMode::Smart,
+                };
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.overlay = Overlay::None;
+                let summary = if let Some(tree) = self.tree.as_mut() {
+                    delete_nodes(tree, &targets, mode, self.opts.dry_run)
+                } else {
+                    return;
+                };
+                for id in &targets {
+                    self.marked.remove(id);
+                }
+                self.apply_delete_feedback(&summary, None);
+                let len = self.visible_nodes().len();
+                self.clamp_item_selection(len);
+            }
+            _ => {}
+        }
+    }
+
+    fn select_category(&mut self, idx: usize) {
+        self.selected_cat_idx = idx;
+        self.cat_state.select(Some(idx));
+        self.nav_stack.clear();
+        self.search_query.clear();
+        self.item_state.select(Some(0));
+        self.focus = FocusPane::Items;
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        match self.focus {
+            FocusPane::Categories => {
+                let len = Category::ALL.len();
+                let next = (self.selected_cat_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                if next != self.selected_cat_idx {
+                    self.selected_cat_idx = next;
+                    self.cat_state.select(Some(next));
+                    self.nav_stack.clear();
+                    self.item_state.select(Some(0));
+                }
+            }
+            FocusPane::Items => {
+                let len = if self.nav_stack.is_empty() && self.current_category() == Category::System {
+                    self.tree.as_ref().map(|t| t.system_hints.len()).unwrap_or(0)
+                } else {
+                    self.visible_nodes().len()
+                };
+                if len == 0 {
+                    self.item_state.select(None);
+                    return;
+                }
+                let curr = self.item_state.selected().unwrap_or(0) as isize;
+                let next = (curr + delta).clamp(0, (len - 1) as isize) as usize;
+                self.item_state.select(Some(next));
+            }
+        }
+    }
+
+    fn jump_edge(&mut self, top: bool) {
+        match self.focus {
+            FocusPane::Categories => {
+                let idx = if top { 0 } else { Category::ALL.len() - 1 };
+                self.select_category(idx);
+                self.focus = FocusPane::Categories;
+            }
+            FocusPane::Items => {
+                let len = self.visible_nodes().len();
+                if len == 0 {
+                    return;
+                }
+                self.item_state.select(Some(if top { 0 } else { len - 1 }));
+            }
+        }
+    }
+
+    fn enter_selection(&mut self) {
+        if self.focus == FocusPane::Categories {
+            self.focus = FocusPane::Items;
+            self.item_state.select(Some(0));
+            return;
+        }
+        let visible = self.visible_nodes();
+        let Some(id) = self.selected_node(&visible) else {
+            return;
+        };
+        let (is_dir, is_summarized) = match &self.tree {
+            Some(t) => {
+                let n = t.node(id);
+                (n.is_dir, n.summarized)
+            }
+            None => return,
+        };
+        if is_dir {
+            if is_summarized && let Some(tree) = self.tree.as_mut() {
+                expand_summarized_node(tree, id);
+            }
+            self.nav_stack.push(id);
+            self.search_query.clear();
+            self.item_state.select(Some(0));
+        }
+    }
+
+    fn go_back(&mut self) {
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.item_state.select(Some(0));
+            return;
+        }
+        if self.focus == FocusPane::Items {
+            let min_depth = usize::from(self.tree.as_ref().is_some_and(|t| t.single_path_mode));
+            if self.nav_stack.len() > min_depth {
+                let popped = self.nav_stack.pop();
+                let visible = self.visible_nodes();
+                let idx = popped
+                    .and_then(|pid| visible.iter().position(|&id| id == pid))
+                    .unwrap_or(0);
+                self.item_state.select(Some(idx));
+            } else if !self.tree.as_ref().is_some_and(|t| t.single_path_mode) {
+                self.focus = FocusPane::Categories;
+            }
+        }
+    }
+
+    fn toggle_mark_current(&mut self, advance: bool) {
+        if self.focus != FocusPane::Items {
+            return;
+        }
+        let visible = self.visible_nodes();
+        let Some(id) = self.selected_node(&visible) else {
+            return;
+        };
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let node = tree.node(id);
+        if !node.verdict.is_deletable() {
+            self.set_flash(
+                format!("Locked: {} ({})", node.name, node.reason),
+                true,
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        if !self.marked.remove(&id) {
+            self.marked.insert(id);
+        }
+        if advance && let Some(curr) = self.item_state.selected() && curr + 1 < visible.len() {
+            self.item_state.select(Some(curr + 1));
+        }
+    }
+
+    fn mark_all_visible_reclaimable(&mut self) {
+        if self.focus != FocusPane::Items {
+            return;
+        }
+        let visible = self.visible_nodes();
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let mut added = 0usize;
+        for id in visible {
+            let n = tree.node(id);
+            if n.verdict.is_reclaimable() && n.verdict.is_deletable() && self.marked.insert(id) {
+                added += 1;
+            }
+        }
+        self.set_flash(
+            format!("Marked {added} reclaimable item(s) · press [x] to review & delete"),
+            false,
+            Duration::from_secs(3),
+        );
+    }
+
+    fn open_batch_confirm(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let ids: Vec<NodeId> = self
+            .marked
+            .iter()
+            .copied()
+            .filter(|&id| !tree.node(id).deleted)
+            .collect();
+        let targets = collapse_nested(tree, &ids);
+        if targets.is_empty() {
+            self.set_flash(
+                "No items marked — press [Space] or [m] to mark, or [D / Alt+d] to delete immediately".to_string(),
+                false,
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        self.overlay = Overlay::ConfirmBatch {
+            targets,
+            mode: DeleteMode::Smart,
+        };
+    }
+
+    fn delete_highlighted_now(&mut self, mode: DeleteMode) {
+        if self.focus != FocusPane::Items {
+            return;
+        }
+        let visible = self.visible_nodes();
+        let Some(id) = self.selected_node(&visible) else {
+            return;
+        };
+        let (name, deletable, reason) = match &self.tree {
+            Some(t) => {
+                let n = t.node(id);
+                (n.name.clone(), n.verdict.is_deletable(), n.reason.clone())
+            }
+            None => return,
+        };
+        if !deletable {
+            self.set_flash(
+                format!("Refused: {name} is protected ({reason})"),
+                true,
+                Duration::from_secs(4),
+            );
+            return;
+        }
+
+        let summary = if let Some(tree) = self.tree.as_mut() {
+            delete_nodes(tree, &[id], mode, self.opts.dry_run)
+        } else {
+            return;
+        };
+        self.marked.remove(&id);
+        self.apply_delete_feedback(&summary, Some(&name));
+        let len = self.visible_nodes().len();
+        self.clamp_item_selection(len);
+    }
+
+    fn apply_delete_feedback(&mut self, summary: &DeleteSummary, single_name: Option<&str>) {
+        let prefix = if summary.dry_run { "[DRY-RUN] " } else { "" };
+        if !summary.errors.is_empty() {
+            self.set_flash(
+                format!("{prefix}Delete error: {}", summary.errors[0]),
+                true,
+                Duration::from_secs(5),
+            );
+            return;
+        }
+        if summary.deleted_count == 0 {
+            if summary.protected_skipped > 0 {
+                self.set_flash(
+                    "Skipped protected system/credential item(s)".to_string(),
+                    true,
+                    Duration::from_secs(3),
+                );
+            }
+            return;
+        }
+        let target_label = match single_name {
+            Some(name) => name.to_string(),
+            None => format!("{} item(s)", summary.deleted_count),
+        };
+        let verb = if summary.permanent_count > 0 && summary.trashed_count == 0 {
+            "Deleted"
+        } else if summary.trashed_count > 0 && summary.permanent_count == 0 {
+            "Trashed"
+        } else {
+            "Removed"
+        };
+        self.set_flash(
+            format!(
+                "{prefix}{verb} {target_label} · freed {}",
+                format::bytes(summary.freed_bytes)
+            ),
+            false,
+            Duration::from_secs(4),
+        );
+    }
+
+    fn jump_to_culprit(&mut self) {
+        if self.focus != FocusPane::Items {
+            return;
+        }
+        let visible = self.visible_nodes();
+        let Some(id) = self.selected_node(&visible) else {
+            return;
+        };
+        let culprit = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.find_culprit(id, is_whole_unit));
+        let Some(c) = culprit else {
+            self.set_flash("No deeper single culprit (>50%)".to_string(), false, Duration::from_secs(2));
+            return;
+        };
+        let Some(target_id) = c.node_id else {
+            return;
+        };
+        let parent_id = self.tree.as_ref().and_then(|t| t.node(target_id).parent);
+        if let Some(pid) = parent_id {
+            if self.nav_stack.last().copied() != Some(pid) {
+                self.nav_stack.push(pid);
+            }
+            let next_visible = self.visible_nodes();
+            let pos = next_visible.iter().position(|&nid| nid == target_id).unwrap_or(0);
+            self.item_state.select(Some(pos));
+            self.set_flash(
+                format!("Jumped to culprit: {} ({})", c.relative, format::bytes(c.size)),
+                false,
+                Duration::from_secs(3),
+            );
+        }
+    }
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+
+pub fn run(opts: TuiOptions) -> io::Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let _guard = TerminalGuard;
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut app = App::new(opts);
+
+    while !app.should_quit {
+        app.poll_scan();
+        app.tick = app.tick.wrapping_add(1);
+        terminal.draw(|frame| draw_ui(frame, &mut app))?;
+
+        let poll_ms = if app.scanning.is_some() { 50 } else { 150 };
+        if event::poll(Duration::from_millis(poll_ms))?
+            && let Event::Key(key) = event::read()?
+        {
+            app.handle_key(key);
+        }
+    }
+
+    Ok(())
+}
+
+fn draw_ui(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    if app.tree.is_none() {
+        draw_scanning(frame, area, app);
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(8),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    draw_header(frame, chunks[0], app);
+
+    let show_sidebar = !app.tree.as_ref().is_some_and(|t| t.single_path_mode)
+        && (area.width >= 92 || app.focus == FocusPane::Categories);
+
+    if show_sidebar {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(28), Constraint::Min(30)])
+            .split(chunks[1]);
+        draw_categories(frame, split[0], app);
+        draw_items(frame, split[1], app);
+    } else {
+        draw_items(frame, chunks[1], app);
+    }
+
+    draw_detail_bar(frame, chunks[2], app);
+    draw_footer(frame, chunks[3], app);
+
+    match app.overlay.clone() {
+        Overlay::Help => draw_help_modal(frame, area),
+        Overlay::ConfirmBatch { targets, mode } => draw_confirm_modal(frame, area, app, &targets, mode),
+        Overlay::None => {}
+    }
+}
+
+fn draw_scanning(frame: &mut Frame, area: Rect, app: &App) {
+    const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let spin = SPINNER[app.tick % SPINNER.len()];
+    let snap = app
+        .scanning
+        .as_ref()
+        .map(|s| s.progress.snapshot());
+    let (files, dirs, bytes, elapsed) = match snap {
+        Some(s) => (
+            format::count(s.files),
+            format::count(s.dirs),
+            format::bytes(s.bytes),
+            format::duration(s.elapsed),
+        ),
+        None => ("0".into(), "0".into(), "0 B".into(), "0ms".into()),
+    };
+    let box_area = centered_rect(60, 9, area);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" {spin} "), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("Scanning filesystem in parallel...", Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(""),
+        Line::from(format!("   Files: {files}   Dirs: {dirs}   Size: {bytes}")),
+        Line::from(format!("   Elapsed: {elapsed}")),
+        Line::from(""),
+        Line::from(Span::styled("   Press q or Esc to cancel", Style::default().fg(Color::DarkGray))),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .title(" scour ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(p, box_area);
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+    let (marked_count, marked_bytes) = app.marked_stats();
+    let total = tree.disk.total_bytes;
+    let used = tree.disk.used_bytes;
+    let avail = tree.disk.available_bytes;
+    let pct = if total > 0 {
+        (used as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut top_spans = vec![
+        Span::styled(" scour ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(format!(
+            " {} · {} files in {}",
+            shorten_home(&tree.scan_path, &tree.home_path),
+            format::count(tree.node(tree.root).file_count),
+            format::duration(tree.elapsed),
+        )),
+    ];
+    if app.scanning.is_some() {
+        top_spans.push(Span::styled(
+            "  [RESCANNING...]",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.opts.dry_run {
+        top_spans.push(Span::styled(
+            "  [DRY-RUN]",
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if marked_count > 0 {
+        top_spans.push(Span::styled(
+            format!("  [MARKED: {marked_count} · {}]", format::bytes(marked_bytes)),
+            Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let bar_width = area.width.saturating_sub(42).clamp(16, 60) as usize;
+    let mut bar_spans = Vec::new();
+    if total > 0 {
+        let segments: &[(Category, Color)] = &[
+            (Category::Llm, Color::Magenta),
+            (Category::Caches, Color::Cyan),
+            (Category::Dev, Color::Yellow),
+            (Category::Trash, Color::Red),
+            (Category::Apps, Color::Blue),
+            (Category::Home, Color::Green),
+            (Category::System, Color::DarkGray),
+        ];
+        let mut used_cols = 0usize;
+        let max_used_cols = ((pct / 100.0) * bar_width as f64).round().clamp(0.0, bar_width as f64) as usize;
+        for &(cat, color) in segments {
+            let sz = tree.category_size(cat);
+            if sz == 0 || used_cols >= max_used_cols {
+                continue;
+            }
+            let cols = ((sz as f64 / total as f64) * bar_width as f64).round() as usize;
+            let cols = cols.min(max_used_cols - used_cols);
+            if cols > 0 {
+                bar_spans.push(Span::styled("█".repeat(cols), Style::default().fg(color)));
+                used_cols += cols;
+            }
+        }
+        if used_cols < max_used_cols {
+            bar_spans.push(Span::styled(
+                "█".repeat(max_used_cols - used_cols),
+                Style::default().fg(Color::DarkGray),
+            ));
+            used_cols = max_used_cols;
+        }
+        if used_cols < bar_width {
+            bar_spans.push(Span::styled(
+                "░".repeat(bar_width - used_cols),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let free_color = if avail < 20 * 1024 * 1024 * 1024 {
+            Color::Red
+        } else if avail < 60 * 1024 * 1024 * 1024 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        bar_spans.push(Span::raw(format!(
+            "  {} / {} ({:.0}%) · ",
+            format::bytes(used),
+            format::bytes(total),
+            pct,
+        )));
+        bar_spans.push(Span::styled(
+            format!("{} free", format::bytes(avail)),
+            Style::default().fg(free_color).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let reclaimable = tree.quick_clean_total();
+    bar_spans.push(Span::raw("  │ "));
+    bar_spans.push(Span::styled(
+        format!("Reclaimable: {}", format::bytes(reclaimable)),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(vec![Line::from(top_spans), Line::from(bar_spans)]), inner);
+}
+
+fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+    let items: Vec<ListItem> = Category::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &cat)| {
+            let size = if cat == Category::QuickClean {
+                tree.quick_clean_total()
+            } else {
+                tree.category_size(cat)
+            };
+            let dot_color = category_color(cat);
+            let line = Line::from(vec![
+                Span::styled(format!("{} ", i + 1), Style::default().fg(Color::DarkGray)),
+                Span::styled("● ", Style::default().fg(dot_color)),
+                Span::raw(format!("{:<12} ", cat.label())),
+                Span::styled(
+                    format!("{:>9}", format::bytes(size)),
+                    Style::default().fg(if size > 0 { Color::White } else { Color::DarkGray }),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let border_color = if app.focus == FocusPane::Categories {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(" Categories ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(35, 50, 68))
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_stateful_widget(list, area, &mut app.cat_state);
+}
+
+fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+    let border_color = if app.focus == FocusPane::Items {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+
+    let title = if let Some(&dir_id) = app.nav_stack.last() {
+        let p = shorten_home(&tree.node(dir_id).path, &tree.home_path);
+        format!(
+            " {p}/  [sort:{} filter:{}] ",
+            app.sort.label(),
+            app.filter.label()
+        )
+    } else {
+        let cat = app.current_category();
+        format!(
+            " {} — {}  [sort:{} filter:{}] ",
+            cat.label(),
+            cat.subtitle(),
+            app.sort.label(),
+            app.filter.label(),
+        )
+    };
+
+    if app.nav_stack.is_empty() && app.current_category() == Category::System {
+        let rows: Vec<ListItem> = if tree.system_hints.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                "  No readable system hint paths (or --no-system was used).",
+                Style::default().fg(Color::DarkGray),
+            )))]
+        } else {
+            tree.system_hints
+                .iter()
+                .map(|h| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled("  LOCK  ", Style::default().fg(Color::Red)),
+                        Span::styled(
+                            format!("{:>10}  ", format::bytes(h.size)),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Span::raw(format!("{:<28} ", h.path.display())),
+                        Span::styled(h.reason.clone(), Style::default().fg(Color::DarkGray)),
+                    ]))
+                })
+                .collect()
+        };
+        let list = List::new(rows)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color)),
+            )
+            .highlight_style(Style::default().bg(Color::Rgb(35, 50, 68)));
+        frame.render_stateful_widget(list, area, &mut app.item_state);
+        return;
+    }
+
+    let visible = app.visible_nodes();
+    let max_size = visible
+        .iter()
+        .map(|&id| tree.node(id).size)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let name_width = area.width.saturating_sub(42).clamp(16, 56) as usize;
+    let show_full_rel = app.nav_stack.is_empty() && app.current_category() == Category::QuickClean;
+
+    let rows: Vec<ListItem> = if visible.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  (empty — press h/Esc to go back or f to clear filter)",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        visible
+            .iter()
+            .map(|&id| {
+                let n = tree.node(id);
+                let is_marked = app.marked.contains(&id);
+                let mark_span = if !n.verdict.is_deletable() {
+                    Span::styled("  · ", Style::default().fg(Color::DarkGray))
+                } else if is_marked {
+                    Span::styled(" [×]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))
+                } else {
+                    Span::styled(" [ ]", Style::default().fg(Color::DarkGray))
+                };
+
+                let size_str = format!("{:>9}", format::bytes(n.size));
+                let size_color = if n.size >= 1024 * 1024 * 1024 {
+                    Color::LightRed
+                } else if n.size >= 100 * 1024 * 1024 {
+                    Color::Yellow
+                } else {
+                    Color::White
+                };
+
+                let bar_cols = 8usize;
+                let filled = ((n.size as f64 / max_size as f64) * bar_cols as f64)
+                    .round()
+                    .clamp(0.0, bar_cols as f64) as usize;
+                let bar = format!("{}{}", "▪".repeat(filled), "·".repeat(bar_cols - filled));
+
+                let raw_name = if show_full_rel {
+                    shorten_home(&n.path, &tree.home_path)
+                } else {
+                    n.name.clone()
+                };
+                let display_name = if n.is_dir {
+                    format!("{raw_name}/")
+                } else {
+                    raw_name
+                };
+                let truncated = truncate_middle(&display_name, name_width);
+
+                let tag = n.verdict.tag();
+                let tag_style = verdict_style(n.verdict);
+                let age = format::short_age(n.mtime_secs, tree.now_secs);
+
+                let name_style = if is_marked {
+                    Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+                } else if n.is_dir {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+
+                ListItem::new(Line::from(vec![
+                    mark_span,
+                    Span::raw(" "),
+                    Span::styled(size_str, Style::default().fg(size_color)),
+                    Span::raw(" "),
+                    Span::styled(bar, Style::default().fg(verdict_color(n.verdict))),
+                    Span::raw(" "),
+                    Span::styled(format!("{truncated:<name_width$}"), name_style),
+                    Span::raw(" "),
+                    Span::styled(format!("{tag:<6}"), tag_style),
+                    Span::raw(" "),
+                    Span::styled(format!("{age:>5}"), Style::default().fg(Color::DarkGray)),
+                ]))
+            })
+            .collect()
+    };
+
+    let list = List::new(rows)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(35, 50, 68))
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_stateful_widget(list, area, &mut app.item_state);
+}
+
+fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+
+    let line1 = if let Some(flash) = app.active_flash() {
+        let style = if flash.is_error {
+            Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
+        };
+        Line::from(Span::styled(format!(" {}", flash.text), style))
+    } else if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
+        let visible = app.visible_nodes();
+        if let Some(id) = app.selected_node(&visible) {
+            let n = tree.node(id);
+            let short = shorten_home(&n.path, &tree.home_path);
+            let mut spans = vec![
+                Span::styled(format!(" {short}"), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!(" ({} files)", format::count(n.file_count)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
+            if !n.reason.is_empty() {
+                spans.push(Span::raw(" · "));
+                spans.push(Span::styled(n.reason.clone(), verdict_style(n.verdict)));
+            }
+            Line::from(spans)
+        } else {
+            Line::from("")
+        }
+    } else {
+        let cat = app.current_category();
+        Line::from(Span::styled(
+            format!(" {}: {}", cat.label(), cat.subtitle()),
+            Style::default().fg(Color::Gray),
+        ))
+    };
+
+    let line2 = if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
+        let visible = app.visible_nodes();
+        if let Some(id) = app.selected_node(&visible) {
+            if let Some(c) = tree.find_culprit(id, is_whole_unit) {
+                Line::from(vec![
+                    Span::styled(" └ Culprit: ", Style::default().fg(Color::Yellow)),
+                    Span::styled(c.relative, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("  {} ({}%)", format::bytes(c.size), c.share_pct)),
+                    Span::raw("  "),
+                    Span::styled("[g] jump straight there", Style::default().fg(Color::Cyan)),
+                ])
+            } else {
+                let n = tree.node(id);
+                if n.verdict.is_deletable() {
+                    let act = if n.verdict.prefers_permanent_delete() {
+                        "permanent delete (frees disk now)"
+                    } else {
+                        "move to Trash (Shift+Del for permanent)"
+                    };
+                    Line::from(Span::styled(
+                        format!("   D / Alt+d: {act}"),
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                } else {
+                    Line::from(Span::styled(
+                        "   Protected item — press Enter to open and inspect cleanable items inside",
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                }
+            }
+        } else {
+            Line::from("")
+        }
+    } else {
+        Line::from("")
+    };
+
+    frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    if app.search_active {
+        let p = Paragraph::new(Line::from(vec![
+            Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" {}_", app.search_query)),
+            Span::styled("   [Enter] apply  [Esc] clear", Style::default().fg(Color::DarkGray)),
+        ]));
+        frame.render_widget(p, area);
+        return;
+    }
+
+    let (marked_count, marked_bytes) = app.marked_stats();
+    let line = if marked_count > 0 {
+        Line::from(vec![
+            Span::styled(
+                format!(" {marked_count} marked ({}) ", format::bytes(marked_bytes)),
+                Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  [x] review & delete  [u] clear marks  [Space] toggle  [D/Alt+d] delete now  [?] help"),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" [Space/m]", Style::default().fg(Color::Cyan)),
+            Span::raw(" mark "),
+            Span::styled("[M]", Style::default().fg(Color::Cyan)),
+            Span::raw(" mark all junk "),
+            Span::styled("[x]", Style::default().fg(Color::Cyan)),
+            Span::raw(" delete marked "),
+            Span::styled("[D/Alt+d]", Style::default().fg(Color::LightRed)),
+            Span::raw(" delete now "),
+            Span::styled("[g]", Style::default().fg(Color::Yellow)),
+            Span::raw(" culprit "),
+            Span::styled("[f]", Style::default().fg(Color::Cyan)),
+            Span::raw(" filter "),
+            Span::styled("[/]", Style::default().fg(Color::Cyan)),
+            Span::raw(" search "),
+            Span::styled("[?]", Style::default().fg(Color::Cyan)),
+            Span::raw(" help "),
+            Span::styled("[q]", Style::default().fg(Color::Cyan)),
+            Span::raw(" quit"),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_confirm_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    targets: &[NodeId],
+    mode: DeleteMode,
+) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+    let total_bytes: u64 = targets.iter().map(|&id| tree.node(id).size).sum();
+    let mode_label = match mode {
+        DeleteMode::Smart => "Smart (permanent for LLM/cache/junk, Trash for other files)",
+        DeleteMode::Permanent => "PERMANENT DELETE (frees disk immediately, cannot undo)",
+        DeleteMode::Trash => "Move to Trash (recoverable, empty Trash to reclaim space)",
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                if app.opts.dry_run { " [DRY-RUN] " } else { " Confirm deletion " },
+                Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  {} item(s) · {}",
+                targets.len(),
+                format::bytes(total_bytes)
+            )),
+        ]),
+        Line::from(Span::styled(format!(" Mode: {mode_label}"), Style::default().fg(Color::Yellow))),
+        Line::from(""),
+    ];
+
+    for &id in targets.iter().take(10) {
+        let n = tree.node(id);
+        let act = match effective_action(tree, id, mode) {
+            EffectiveAction::Permanent => ("PERM ", Color::LightRed),
+            EffectiveAction::Trash => ("TRASH", Color::Yellow),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {} ", act.0), Style::default().fg(act.1)),
+            Span::styled(format!("{:>9}  ", format::bytes(n.size)), Style::default().fg(Color::White)),
+            Span::raw(shorten_home(&n.path, &tree.home_path)),
+        ]));
+    }
+    if targets.len() > 10 {
+        lines.push(Line::from(Span::styled(
+            format!("  ... and {} more item(s)", targets.len() - 10),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [y/Enter] Confirm ", Style::default().fg(Color::Black).bg(Color::LightRed).add_modifier(Modifier::BOLD)),
+        Span::raw("  [p] Permanent  [t] Trash  [a] Smart  [Esc/n] Cancel"),
+    ]));
+
+    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let modal = centered_rect(76, h, area);
+    frame.render_widget(Clear, modal);
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(" Review Marked Deletions ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::LightRed)),
+        );
+    frame.render_widget(widget, modal);
+}
+
+fn draw_help_modal(frame: &mut Frame, area: Rect) {
+    let lines = vec![
+        Line::from(Span::styled(" Navigation", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+        Line::from("  j/k or ↑/↓        Move cursor          PgUp/PgDn, Ctrl+u/d  Page"),
+        Line::from("  Enter / l / →     Open folder/cat      h / ← / Esc / Bksp   Go up"),
+        Line::from("  Tab               Switch pane          1-9                  Jump to category"),
+        Line::from("  g                 Jump to biggest culprit (>50% child)"),
+        Line::from("  /                 Live search          f / s                Filter / Sort"),
+        Line::from("  r                 Rescan disk          q / Ctrl+c           Quit"),
+        Line::from(""),
+        Line::from(Span::styled(" Marking & Deletion", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))),
+        Line::from("  Space             Toggle mark & move down"),
+        Line::from("  m                 Toggle mark in place"),
+        Line::from("  M (Shift+m)       Mark all visible reclaimable (llm/cache/junk)"),
+        Line::from("  u                 Clear all marks"),
+        Line::from("  x                 Review & delete all marked items"),
+        Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (smart mode)"),
+        Line::from("  Shift+Del / Alt+D Permanent delete RIGHT AWAY (bypasses Trash)"),
+        Line::from(""),
+        Line::from(Span::styled(" Safety", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))),
+        Line::from("  LLM/cache/junk/Trash delete permanently to free disk immediately."),
+        Line::from("  Regular files move to Trash by default. Credentials, SSH, GPG & OS dirs are locked."),
+        Line::from(""),
+        Line::from(Span::styled(" Press Esc, Enter, or ? to close", Style::default().fg(Color::DarkGray))),
+    ];
+    let modal = centered_rect(78, 22, area);
+    frame.render_widget(Clear, modal);
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .title(" scour — Keybindings ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(p, modal);
+}
+
+fn centered_rect(max_w: u16, height: u16, area: Rect) -> Rect {
+    let w = max_w.min(area.width.saturating_sub(2));
+    let h = height.min(area.height.saturating_sub(2));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect { x, y, width: w, height: h }
+}
+
+fn category_color(cat: Category) -> Color {
+    match cat {
+        Category::QuickClean => Color::LightCyan,
+        Category::Llm => Color::Magenta,
+        Category::Caches => Color::Cyan,
+        Category::Dev => Color::Yellow,
+        Category::Trash => Color::Red,
+        Category::Downloads => Color::LightBlue,
+        Category::Apps => Color::Blue,
+        Category::Home => Color::Green,
+        Category::System => Color::DarkGray,
+    }
+}
+
+fn verdict_color(v: Verdict) -> Color {
+    match v {
+        Verdict::Llm => Color::Magenta,
+        Verdict::Cache => Color::Cyan,
+        Verdict::Junk => Color::Yellow,
+        Verdict::Unused => Color::Blue,
+        Verdict::System | Verdict::Protected => Color::Red,
+        Verdict::Yours => Color::DarkGray,
+    }
+}
+
+fn verdict_style(v: Verdict) -> Style {
+    match v {
+        Verdict::Llm => Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+        Verdict::Cache => Style::default().fg(Color::Cyan),
+        Verdict::Junk => Style::default().fg(Color::Yellow),
+        Verdict::Unused => Style::default().fg(Color::LightBlue),
+        Verdict::System | Verdict::Protected => Style::default().fg(Color::Red),
+        Verdict::Yours => Style::default().fg(Color::DarkGray),
+    }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let head = (max_chars - 1) / 2;
+    let tail = max_chars - 1 - head;
+    let mut out = String::with_capacity(max_chars + 3);
+    for c in &chars[..head] {
+        out.push(*c);
+    }
+    out.push('…');
+    for c in &chars[chars.len() - tail..] {
+        out.push(*c);
+    }
+    out
+}

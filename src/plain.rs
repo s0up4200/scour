@@ -1,0 +1,275 @@
+use crate::classify::is_whole_unit;
+use crate::format::{self, shorten_home};
+use crate::model::{Category, DirTree, DiskStats, SystemHint, Verdict};
+use serde::Serialize;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlainOptions {
+    pub focus: Option<Category>,
+    pub top: usize,
+    pub color: bool,
+}
+
+#[derive(Serialize)]
+struct JsonReport {
+    scan_path: PathBuf,
+    elapsed_ms: u128,
+    files_scanned: u64,
+    disk: DiskStats,
+    reclaimable_bytes: u64,
+    categories: Vec<JsonCategory>,
+    quick_clean: Vec<JsonItem>,
+    system_hints: Vec<SystemHint>,
+}
+
+#[derive(Serialize)]
+struct JsonCategory {
+    category: Category,
+    label: &'static str,
+    bytes: u64,
+    item_count: usize,
+}
+
+#[derive(Serialize)]
+struct JsonItem {
+    path: PathBuf,
+    size: u64,
+    verdict: Verdict,
+    reason: String,
+    age: String,
+}
+
+pub fn render_json(tree: &DirTree, opts: PlainOptions) -> Result<String, serde_json::Error> {
+    let categories: Vec<JsonCategory> = Category::DISJOINT
+        .iter()
+        .map(|&cat| {
+            let count = if cat == Category::System {
+                tree.system_hints.len()
+            } else {
+                tree.category_items(cat).len()
+            };
+            JsonCategory {
+                category: cat,
+                label: cat.label(),
+                bytes: tree.category_size(cat),
+                item_count: count,
+            }
+        })
+        .collect();
+
+    let source_ids = match opts.focus {
+        Some(cat) => tree.category_items(cat),
+        None => tree.category_items(Category::QuickClean),
+    };
+
+    let quick_clean: Vec<JsonItem> = source_ids
+        .into_iter()
+        .take(opts.top)
+        .map(|id| {
+            let n = tree.node(id);
+            JsonItem {
+                path: n.path.clone(),
+                size: n.size,
+                verdict: n.verdict,
+                reason: n.reason.clone(),
+                age: format::short_age(n.mtime_secs, tree.now_secs),
+            }
+        })
+        .collect();
+
+    let report = JsonReport {
+        scan_path: tree.scan_path.clone(),
+        elapsed_ms: tree.elapsed.as_millis(),
+        files_scanned: tree.node(tree.root).file_count,
+        disk: tree.disk,
+        reclaimable_bytes: tree.quick_clean_total(),
+        categories,
+        quick_clean,
+        system_hints: tree.system_hints.clone(),
+    };
+
+    serde_json::to_string_pretty(&report)
+}
+
+pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
+    let c = Ansi::new(opts.color);
+    let total = tree.disk.total_bytes;
+    let used = tree.disk.used_bytes;
+    let avail = tree.disk.available_bytes;
+    let pct = if total > 0 {
+        (used as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    println!(
+        "{}scour{}  {}  {}({} files in {}){}",
+        c.bold,
+        c.reset,
+        shorten_home(&tree.scan_path, &tree.home_path),
+        c.dim,
+        format::count(tree.node(tree.root).file_count),
+        format::duration(tree.elapsed),
+        c.reset,
+    );
+
+    if total > 0 {
+        let bar_w = 40usize;
+        let filled = ((pct / 100.0) * bar_w as f64).round().clamp(0.0, bar_w as f64) as usize;
+        let bar_color = if pct >= 85.0 {
+            c.red
+        } else if pct >= 70.0 {
+            c.yellow
+        } else {
+            c.green
+        };
+        println!(
+            "{}{}{}{}{}  {} / {} ({:.0}%) · {}{} free{}",
+            bar_color,
+            "█".repeat(filled),
+            c.dim,
+            "░".repeat(bar_w - filled),
+            c.reset,
+            format::bytes(used),
+            format::bytes(total),
+            pct,
+            c.green,
+            format::bytes(avail),
+            c.reset,
+        );
+    }
+
+    let reclaimable = tree.quick_clean_total();
+    println!(
+        "{}Reclaimable (LLM + Caches + Build Junk):{} {}{}{}\n",
+        c.bold,
+        c.reset,
+        c.cyan,
+        format::bytes(reclaimable),
+        c.reset,
+    );
+
+    println!("{}Categories{}", c.bold, c.reset);
+    for &cat in &Category::DISJOINT {
+        let sz = tree.category_size(cat);
+        if sz == 0 {
+            continue;
+        }
+        println!(
+            "  {:<15} {:>10}  {}{}{}",
+            cat.label(),
+            format::bytes(sz),
+            c.dim,
+            cat.subtitle(),
+            c.reset,
+        );
+    }
+
+    let focus = opts.focus.unwrap_or(Category::QuickClean);
+    let items = tree.category_items(focus);
+    println!(
+        "\n{}Top {} ({}){}",
+        c.bold,
+        focus.label(),
+        items.len(),
+        c.reset
+    );
+
+    if items.is_empty() {
+        println!("  {}Nothing found.{}", c.dim, c.reset);
+    } else {
+        for id in items.into_iter().take(opts.top) {
+            let n = tree.node(id);
+            let rel = shorten_home(&n.path, &tree.home_path);
+            let display = if n.is_dir { format!("{rel}/") } else { rel };
+            let tag = n.verdict.tag();
+            let tag_color = match n.verdict {
+                Verdict::Llm => c.magenta,
+                Verdict::Cache => c.cyan,
+                Verdict::Junk => c.yellow,
+                Verdict::Unused => c.dim,
+                Verdict::System | Verdict::Protected => c.red,
+                Verdict::Yours => c.reset,
+            };
+            let age = format::short_age(n.mtime_secs, tree.now_secs);
+            println!(
+                "  {:>10}  {}{:<6}{}  {:<42}  {:>5}  {}{}{}",
+                format::bytes(n.size),
+                tag_color,
+                tag,
+                c.reset,
+                display,
+                age,
+                c.dim,
+                n.reason,
+                c.reset,
+            );
+            if focus != Category::QuickClean
+                && let Some(culprit) = tree.find_culprit(id, is_whole_unit)
+            {
+                println!(
+                    "              {}└ mostly in {}  {} ({}%){}",
+                    c.dim,
+                    culprit.relative,
+                    format::bytes(culprit.size),
+                    culprit.share_pct,
+                    c.reset,
+                );
+            }
+        }
+    }
+
+    if !tree.system_hints.is_empty() && opts.focus.is_none() {
+        println!("\n{}System hints (read-only){}", c.bold, c.reset);
+        for hint in tree.system_hints.iter().take(6) {
+            println!(
+                "  {:>10}  {:<28}  {}{}{}",
+                format::bytes(hint.size),
+                hint.path.display(),
+                c.dim,
+                hint.reason,
+                c.reset,
+            );
+        }
+    }
+}
+
+struct Ansi {
+    bold: &'static str,
+    dim: &'static str,
+    red: &'static str,
+    green: &'static str,
+    yellow: &'static str,
+    cyan: &'static str,
+    magenta: &'static str,
+    reset: &'static str,
+}
+
+impl Ansi {
+    fn new(enabled: bool) -> Self {
+        if enabled {
+            Self {
+                bold: "\x1b[1m",
+                dim: "\x1b[2m",
+                red: "\x1b[31m",
+                green: "\x1b[32m",
+                yellow: "\x1b[33m",
+                cyan: "\x1b[36m",
+                magenta: "\x1b[35m",
+                reset: "\x1b[0m",
+            }
+        } else {
+            Self {
+                bold: "",
+                dim: "",
+                red: "",
+                green: "",
+                yellow: "",
+                cyan: "",
+                magenta: "",
+                reset: "",
+            }
+        }
+    }
+}

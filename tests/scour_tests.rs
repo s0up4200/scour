@@ -1,0 +1,243 @@
+#![forbid(unsafe_code)]
+
+use scour::classify::{classify_path, is_protected, is_whole_unit};
+use scour::delete::{DeleteMode, collapse_nested, delete_nodes};
+use scour::disk::XdgDirs;
+use scour::model::{ScanProgress, Verdict};
+use scour::scanner::{ScanOptions, expand_summarized_node, scan};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let unique = format!(
+            "scour-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn llm_and_cache_classification_protects_credentials() {
+    let home = PathBuf::from("/fake/home/alice");
+    let xdg = XdgDirs::from_home(home.clone());
+    let now = 1_700_000_000;
+
+    let llm_cases = [
+        ".cache/agent-scratch",
+        ".cache/claude-cli-nodejs",
+        ".cache/huggingface",
+        ".cache/ms-playwright",
+        ".claude/projects",
+        ".claude/session-env",
+        ".claude-2/backups",
+        ".codex/archived_sessions",
+        ".codex/logs_2.sqlite",
+        ".t3/scratch",
+        ".t3/caches",
+        ".t3/worktrees",
+        ".grok/downloads",
+    ];
+    for rel in llm_cases {
+        let p = home.join(rel);
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert_eq!(c.verdict, Verdict::Llm, "expected Llm for {rel}");
+        assert!(c.verdict.is_deletable(), "expected deletable for {rel}");
+        assert!(c.verdict.prefers_permanent_delete(), "expected permanent default for {rel}");
+    }
+
+    let cache_cases = [
+        ".cache/go-build",
+        ".cache/uv",
+        ".cache/mesa_shader_cache",
+        ".cargo/registry/cache",
+        "go/pkg/mod/cache",
+        ".npm/_cacache",
+    ];
+    for rel in cache_cases {
+        let p = home.join(rel);
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert_eq!(c.verdict, Verdict::Cache, "expected Cache for {rel}");
+        assert!(c.verdict.is_deletable());
+    }
+
+    let protected_cases = [
+        home.join(".ssh"),
+        home.join(".ssh/id_ed25519"),
+        home.join(".gnupg"),
+        home.join(".local/share/keyrings"),
+        home.join(".claude"),
+        home.join(".claude/.credentials.json"),
+        home.join(".claude/settings.json"),
+        home.join(".claude/CLAUDE.md"),
+        home.join(".claude/skills"),
+        home.join(".codex/auth.json"),
+        home.join(".codex/AGENTS.md"),
+        home.join(".t3/service.env"),
+        home.join(".config/chromium"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/etc/fstab"),
+        PathBuf::from("/var/cache/pacman/pkg"),
+    ];
+    for p in protected_cases {
+        assert!(is_protected(&p, &xdg), "expected protected for {}", p.display());
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert!(!c.verdict.is_deletable(), "expected non-deletable for {}", p.display());
+    }
+}
+
+#[test]
+fn scanner_handles_culprits_hardlinks_and_symlink_loops() {
+    let tmp = TempDir::new("scan");
+    let repo = tmp.path().join("project");
+    let nm = repo.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    fs::write(repo.join("README.md"), vec![b'a'; 1024]).unwrap();
+
+    let big_file = nm.join("bundle.bin");
+    fs::write(&big_file, vec![b'b'; 200_000]).unwrap();
+    let hardlink = nm.join("bundle-link.bin");
+    fs::hard_link(&big_file, &hardlink).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path(), repo.join("loop-to-root")).unwrap();
+
+    let tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+
+    let root_size = tree.node(tree.root).size;
+    assert!(root_size >= 200_000 && root_size < 350_000, "unexpected size {root_size} (hardlink or symlink loop counted?)");
+
+    let culprit = tree
+        .find_culprit(tree.root, is_whole_unit)
+        .expect("should find node_modules culprit");
+    assert_eq!(culprit.relative, "project/node_modules/");
+    assert_eq!(culprit.verdict, Verdict::Junk);
+    assert!(culprit.share_pct >= 90);
+}
+
+#[test]
+fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
+    let tmp = TempDir::new("delete");
+    let cache_dir = tmp.path().join("node_modules");
+    let sub_dir = cache_dir.join("pkg");
+    let keep_file = tmp.path().join("keep.txt");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("a.bin"), vec![1u8; 65_536]).unwrap();
+    fs::write(cache_dir.join("b.bin"), vec![2u8; 32_768]).unwrap();
+    fs::write(&keep_file, vec![3u8; 8_192]).unwrap();
+
+    let mut tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+
+    let nm_id = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == "node_modules")
+        .expect("node_modules node")
+        .id;
+    assert!(tree.node(nm_id).summarized);
+    expand_summarized_node(&mut tree, nm_id);
+    assert!(!tree.node(nm_id).summarized);
+    let pkg_id = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == "pkg")
+        .expect("pkg node after expand")
+        .id;
+    let keep_id = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == "keep.txt")
+        .expect("keep node")
+        .id;
+
+    let collapsed = collapse_nested(&tree, &[nm_id, pkg_id]);
+    assert_eq!(collapsed, vec![nm_id]);
+
+    let empty_res = delete_nodes(&mut tree, &[], DeleteMode::Permanent, false);
+    assert_eq!(empty_res.deleted_count, 0);
+    assert_eq!(empty_res.freed_bytes, 0);
+
+    let mut dry_tree = tree.clone();
+    let original_root = dry_tree.node(dry_tree.root).size;
+    let nm_size = dry_tree.node(nm_id).size;
+    let keep_size = dry_tree.node(keep_id).size;
+
+    let dry_res = delete_nodes(&mut dry_tree, &[nm_id, pkg_id], DeleteMode::Smart, true);
+    assert_eq!(dry_res.deleted_count, 1);
+    assert_eq!(dry_res.freed_bytes, nm_size);
+    assert!(cache_dir.exists(), "dry-run must not delete files on disk");
+    assert_eq!(dry_tree.node(dry_tree.root).size, original_root - nm_size);
+
+    let real_res = delete_nodes(&mut tree, &[nm_id, pkg_id], DeleteMode::Smart, false);
+    assert_eq!(real_res.deleted_count, 1);
+    assert_eq!(real_res.permanent_count, 1);
+    assert_eq!(real_res.freed_bytes, nm_size);
+    assert!(!cache_dir.exists(), "real delete must remove directory");
+    assert!(keep_file.exists(), "unmarked sibling must stay intact");
+    assert_eq!(tree.node(tree.root).size, keep_size);
+}
+
+#[test]
+fn delete_engine_refuses_protected_agent_credentials() {
+    let tmp = TempDir::new("protect");
+    let claude = tmp.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let creds = claude.join(".credentials.json");
+    fs::write(&creds, b"{\"secret\":true}").unwrap();
+
+    let mut tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+    tree.home_path = tmp.path().to_path_buf();
+
+    let creds_id = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == ".credentials.json")
+        .expect("creds node")
+        .id;
+
+    let res = delete_nodes(&mut tree, &[creds_id], DeleteMode::Permanent, false);
+    assert_eq!(res.deleted_count, 0);
+    assert_eq!(res.protected_skipped, 1);
+    assert!(creds.exists(), "protected credential file must never be deleted");
+}
