@@ -1,6 +1,6 @@
 # scour
 
-`scour` is a fast terminal disk analyzer and cleaner written in safe Rust. It is an alternative to [fix-storage](https://github.com/govijr/fix-storage) for cleaning caches and leftovers from LLM tools and coding agents. The crate uses `#![forbid(unsafe_code)]` and builds to a single 2 MB binary.
+`scour` is a fast terminal disk analyzer and cleaner written in safe Rust. It finds and removes caches and leftovers from LLM tools and coding agents. The crate uses `#![forbid(unsafe_code)]` and builds to a single 2 MB binary.
 
 ## Features
 
