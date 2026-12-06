@@ -60,7 +60,6 @@ fn llm_and_cache_classification_protects_credentials() {
         ".codex/logs_2.sqlite",
         ".t3/scratch",
         ".t3/caches",
-        ".t3/worktrees",
         ".grok/downloads",
     ];
     for rel in llm_cases {
@@ -70,6 +69,11 @@ fn llm_and_cache_classification_protects_credentials() {
         assert!(c.verdict.is_deletable(), "expected deletable for {rel}");
         assert!(c.verdict.prefers_permanent_delete(), "expected permanent default for {rel}");
     }
+
+    let wt = classify_path(&home.join(".t3/worktrees"), true, false, now, now, &xdg);
+    assert_eq!(wt.verdict, Verdict::Unused);
+    assert!(!wt.verdict.is_reclaimable());
+    assert!(!wt.verdict.prefers_permanent_delete());
 
     let cache_cases = [
         ".cache/go-build",
@@ -362,8 +366,8 @@ fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
     assert!(is_bulk_mark_safe(&home.join(".t3/caches"), Verdict::Llm, &xdg));
     assert!(is_bulk_mark_safe(&home.join("repo/node_modules"), Verdict::Junk, &xdg));
 
-    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees"), Verdict::Llm, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees/qui/wt-1"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees"), Verdict::Unused, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees/qui/wt-1"), Verdict::Unused, &xdg));
     assert!(!is_bulk_mark_safe(&home.join(".t3/scratch"), Verdict::Llm, &xdg));
     assert!(!is_bulk_mark_safe(&home.join(".claude/projects"), Verdict::Llm, &xdg));
     assert!(!is_bulk_mark_safe(&home.join(".codex/archived_sessions"), Verdict::Llm, &xdg));

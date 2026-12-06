@@ -694,8 +694,8 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
         }
         if s == "worktrees" {
             return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "T3 Code agent git worktrees · clear finished ones".to_string(),
+                verdict: Verdict::Unused,
+                reason: "T3 Code git worktrees · remove finished ones with git worktree remove".to_string(),
             });
         }
         if s == "userdata" {
