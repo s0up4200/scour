@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ratatui::style::Color;
-use scour::classify::{classify_path, is_protected, is_whole_unit};
+use scour::classify::{classify_path, is_bulk_mark_safe, is_protected, is_whole_unit};
 use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
 use scour::model::{ScanProgress, Verdict};
@@ -350,4 +350,23 @@ fn parallel_delete_handles_symlinks_safely_and_supports_cancellation() {
     assert!(outcome.cancelled);
     assert!(outcome.succeeded.is_empty());
     assert!(cancel_dir.exists(), "cancelled delete must not remove files");
+}
+
+#[test]
+fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
+    let home = PathBuf::from("/fake/home/alice");
+    let xdg = XdgDirs::from_home(home.clone());
+
+    assert!(is_bulk_mark_safe(&home.join(".cache/go-build"), Verdict::Cache, &xdg));
+    assert!(is_bulk_mark_safe(&home.join(".cache/agent-scratch"), Verdict::Llm, &xdg));
+    assert!(is_bulk_mark_safe(&home.join(".t3/caches"), Verdict::Llm, &xdg));
+    assert!(is_bulk_mark_safe(&home.join("repo/node_modules"), Verdict::Junk, &xdg));
+
+    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees/qui/wt-1"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".t3/scratch"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".claude/projects"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".codex/archived_sessions"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join("Documents"), Verdict::Yours, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".claude/.credentials.json"), Verdict::Protected, &xdg));
 }

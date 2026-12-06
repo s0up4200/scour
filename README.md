@@ -77,7 +77,7 @@ These keys control the interactive terminal view. Press `?` inside `scour` at an
 | `1` to `9` | Jump to a category |
 | `Space` | Toggle mark on the current item and move down |
 | `m` | Toggle mark on the current item in place |
-| `M` | Mark all visible reclaimable items |
+| `M` | Mark visible caches and build junk (skips agent sessions and worktrees) |
 | `u` | Clear all marks |
 | `x` | Review marked items and confirm deletion |
 | `D` or `Alt+d` | Delete the current item right away |

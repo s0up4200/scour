@@ -1,4 +1,5 @@
-use crate::classify::is_whole_unit;
+use crate::classify::{is_bulk_mark_safe, is_whole_unit};
+use crate::disk::XdgDirs;
 use crate::delete::{
     DeleteBatchOutcome, DeleteMode, DeleteProgress, DeleteSummary, EffectiveAction,
     apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
@@ -736,18 +737,27 @@ impl App {
         let Some(tree) = &self.tree else {
             return;
         };
+        let xdg = XdgDirs::from_home(tree.home_path.clone());
         let mut added = 0usize;
+        let mut skipped_sessions = 0usize;
         for id in visible {
             let n = tree.node(id);
-            if n.verdict.is_reclaimable() && n.verdict.is_deletable() && self.marked.insert(id) {
-                added += 1;
+            if is_bulk_mark_safe(&n.path, n.verdict, &xdg) {
+                if self.marked.insert(id) {
+                    added += 1;
+                }
+            } else if n.verdict == Verdict::Llm && n.verdict.is_deletable() {
+                skipped_sessions += 1;
             }
         }
-        self.set_flash(
-            format!("Marked {added} reclaimable item(s) · press [x] to review & delete"),
-            false,
-            Duration::from_secs(3),
-        );
+        let msg = if skipped_sessions > 0 {
+            format!(
+                "Marked {added} reclaimable item(s) · skipped {skipped_sessions} agent session/worktree item(s) · [x] review"
+            )
+        } else {
+            format!("Marked {added} reclaimable item(s) · press [x] to review & delete")
+        };
+        self.set_flash(msg, false, Duration::from_secs(3));
     }
 
     fn open_batch_confirm(&mut self) {
@@ -1514,7 +1524,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(" [Space/m]", Style::default().fg(t.accent)),
             Span::styled(" mark ", label),
             Span::styled("[M]", Style::default().fg(t.accent)),
-            Span::styled(" mark all junk ", label),
+            Span::styled(" mark reclaimable ", label),
             Span::styled("[x]", Style::default().fg(t.accent)),
             Span::styled(" delete marked ", label),
             Span::styled("[D/Alt+d]", Style::default().fg(t.bright_red)),
@@ -1628,7 +1638,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from(Span::styled(" Marking & Deletion", Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD))),
         Line::from("  Space             Toggle mark & move down"),
         Line::from("  m                 Toggle mark in place"),
-        Line::from("  M (Shift+m)       Mark all visible reclaimable (llm/cache/junk)"),
+        Line::from("  M (Shift+m)       Mark visible caches & junk (skips agent sessions/worktrees)"),
         Line::from("  u                 Clear all marks"),
         Line::from("  x                 Review & delete all marked items"),
         Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (smart mode)"),

@@ -173,6 +173,35 @@ const DEV_HOME_DIRS: &[&str] = &[
 const INSTALLER_EXTS: &[&str] = &["dmg", "pkg", "mpkg", "iso", "xip", "deb", "rpm", "msi", "appimage"];
 const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz", "zst"];
 
+pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
+    if !verdict.is_deletable() || is_protected(path, xdg) {
+        return false;
+    }
+    match verdict {
+        Verdict::Cache | Verdict::Junk => true,
+        Verdict::Llm => {
+            if path.starts_with(&xdg.cache) {
+                return true;
+            }
+            if let Ok(rel) = path.strip_prefix(&xdg.home) {
+                let s = rel.to_string_lossy();
+                if s == ".t3/caches"
+                    || s.starts_with(".t3/caches/")
+                    || s == ".claude/cache"
+                    || s.starts_with(".claude/cache/")
+                    || s == ".codex/cache"
+                    || s == ".codex/tmp"
+                    || s.starts_with(".claude.json.tmp")
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Verdict::Unused | Verdict::System | Verdict::Protected | Verdict::Yours => false,
+    }
+}
+
 pub fn is_whole_unit(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
