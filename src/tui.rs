@@ -1,5 +1,8 @@
 use crate::classify::is_whole_unit;
-use crate::delete::{DeleteMode, DeleteSummary, EffectiveAction, collapse_nested, delete_nodes, effective_action};
+use crate::delete::{
+    DeleteBatchOutcome, DeleteMode, DeleteProgress, DeleteSummary, EffectiveAction,
+    apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
+};
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
 use crate::scanner::{ScanOptions, expand_summarized_node, scan};
@@ -113,12 +116,20 @@ struct ActiveScan {
     rx: Receiver<DirTree>,
 }
 
+struct ActiveDelete {
+    progress: Arc<DeleteProgress>,
+    rx: Receiver<DeleteBatchOutcome>,
+    single_name: Option<String>,
+    targets: Vec<NodeId>,
+}
+
 struct App {
     opts: TuiOptions,
     theme: Theme,
     theme_watcher: ThemeWatcher,
     tree: Option<DirTree>,
     scanning: Option<ActiveScan>,
+    deleting: Option<ActiveDelete>,
     focus: FocusPane,
     selected_cat_idx: usize,
     nav_stack: Vec<NodeId>,
@@ -154,6 +165,7 @@ impl App {
             theme_watcher,
             tree: None,
             scanning: None,
+            deleting: None,
             focus: FocusPane::Items,
             selected_cat_idx,
             nav_stack: Vec::new(),
@@ -226,6 +238,73 @@ impl App {
                 Duration::from_secs(4),
             );
         }
+    }
+
+    fn poll_delete(&mut self) {
+        let finished = if let Some(active) = &self.deleting {
+            active.rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(outcome) = finished {
+            let active = self.deleting.take();
+            let succeeded_ids: Vec<NodeId> = outcome.succeeded.iter().map(|(id, _)| *id).collect();
+            let summary = if let Some(tree) = self.tree.as_mut() {
+                apply_delete_outcome(tree, outcome)
+            } else {
+                return;
+            };
+            for id in &succeeded_ids {
+                self.marked.remove(id);
+            }
+            if !summary.cancelled && let Some(a) = &active {
+                for id in &a.targets {
+                    if self.tree.as_ref().is_some_and(|t| t.node(*id).deleted) {
+                        self.marked.remove(id);
+                    }
+                }
+            }
+            let single_name = active.and_then(|a| a.single_name);
+            self.apply_delete_feedback(&summary, single_name.as_deref());
+            let len = self.visible_nodes().len();
+            self.clamp_item_selection(len);
+        }
+    }
+
+    fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
+        if self.deleting.is_some() {
+            return;
+        }
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let plan = plan_delete(tree, &targets, mode, self.opts.dry_run);
+        if plan.items.is_empty() {
+            let summary = DeleteSummary {
+                protected_skipped: plan.protected_skipped,
+                dry_run: self.opts.dry_run,
+                ..Default::default()
+            };
+            self.apply_delete_feedback(&summary, single_name.as_deref());
+            return;
+        }
+
+        let progress = Arc::new(DeleteProgress::new(plan.items.len()));
+        if let Some(first) = plan.items.first() {
+            progress.set_current_target(&first.display_name);
+        }
+        let progress_bg = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = execute_delete_plan(&plan, &progress_bg);
+            let _ = tx.send(outcome);
+        });
+        self.deleting = Some(ActiveDelete {
+            progress,
+            rx,
+            single_name,
+            targets,
+        });
     }
 
     fn current_category(&self) -> Category {
@@ -331,7 +410,17 @@ impl App {
             if let Some(active) = &self.scanning {
                 active.progress.cancel();
             }
+            if let Some(active) = &self.deleting {
+                active.progress.cancel();
+            }
             self.should_quit = true;
+            return;
+        }
+
+        if let Some(active) = &self.deleting {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                active.progress.cancel();
+            }
             return;
         }
 
@@ -502,17 +591,7 @@ impl App {
             }
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 self.overlay = Overlay::None;
-                let summary = if let Some(tree) = self.tree.as_mut() {
-                    delete_nodes(tree, &targets, mode, self.opts.dry_run)
-                } else {
-                    return;
-                };
-                for id in &targets {
-                    self.marked.remove(id);
-                }
-                self.apply_delete_feedback(&summary, None);
-                let len = self.visible_nodes().len();
-                self.clamp_item_selection(len);
+                self.start_delete(targets, mode, None);
             }
             _ => {}
         }
@@ -720,19 +799,22 @@ impl App {
             return;
         }
 
-        let summary = if let Some(tree) = self.tree.as_mut() {
-            delete_nodes(tree, &[id], mode, self.opts.dry_run)
-        } else {
-            return;
-        };
-        self.marked.remove(&id);
-        self.apply_delete_feedback(&summary, Some(&name));
-        let len = self.visible_nodes().len();
-        self.clamp_item_selection(len);
+        self.start_delete(vec![id], mode, Some(name));
     }
 
     fn apply_delete_feedback(&mut self, summary: &DeleteSummary, single_name: Option<&str>) {
         let prefix = if summary.dry_run { "[DRY-RUN] " } else { "" };
+        if summary.cancelled {
+            self.set_flash(
+                format!(
+                    "{prefix}Cancelled after removing {} file(s) — press [r] to rescan",
+                    format::count(summary.files_removed)
+                ),
+                true,
+                Duration::from_secs(5),
+            );
+            return;
+        }
         if !summary.errors.is_empty() {
             self.set_flash(
                 format!("{prefix}Delete error: {}", summary.errors[0]),
@@ -831,13 +913,18 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
 
     while !app.should_quit {
         app.poll_scan();
+        app.poll_delete();
         if let Some(updated) = app.theme_watcher.poll_reload() {
             app.theme = updated;
         }
         app.tick = app.tick.wrapping_add(1);
         terminal.draw(|frame| draw_ui(frame, &mut app))?;
 
-        let poll_ms = if app.scanning.is_some() { 50 } else { 150 };
+        let poll_ms = if app.scanning.is_some() || app.deleting.is_some() {
+            50
+        } else {
+            150
+        };
         if event::poll(Duration::from_millis(poll_ms))?
             && let Event::Key(key) = event::read()?
         {
@@ -884,11 +971,65 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     draw_detail_bar(frame, chunks[2], app);
     draw_footer(frame, chunks[3], app);
 
-    match app.overlay.clone() {
-        Overlay::Help => draw_help_modal(frame, area, &app.theme),
-        Overlay::ConfirmBatch { targets, mode } => draw_confirm_modal(frame, area, app, &targets, mode),
-        Overlay::None => {}
+    if app.deleting.is_some() {
+        draw_deleting_modal(frame, area, app);
+    } else {
+        match app.overlay.clone() {
+            Overlay::Help => draw_help_modal(frame, area, &app.theme),
+            Overlay::ConfirmBatch { targets, mode } => draw_confirm_modal(frame, area, app, &targets, mode),
+            Overlay::None => {}
+        }
     }
+}
+
+fn draw_deleting_modal(frame: &mut Frame, area: Rect, app: &App) {
+    const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let Some(active) = &app.deleting else {
+        return;
+    };
+    let t = &app.theme;
+    let spin = SPINNER[app.tick % SPINNER.len()];
+    let snap = active.progress.snapshot();
+    let title = if app.opts.dry_run {
+        " Deleting (DRY-RUN) "
+    } else {
+        " Deleting "
+    };
+    let status = if snap.cancelled {
+        "Cancelling deletion..."
+    } else {
+        "Deleting in background (parallel)..."
+    };
+    let target = truncate_middle(&snap.current_target, 54);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" {spin} "), Style::default().fg(t.bright_red).add_modifier(Modifier::BOLD)),
+            Span::styled(status, Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(format!("   Target: {target}"), Style::default().fg(t.fg_file))),
+        Line::from(Span::styled(
+            format!(
+                "   Items: {} / {}   Files removed: {}   Elapsed: {}",
+                snap.items_done,
+                snap.items_total,
+                format::count(snap.files_removed),
+                format::duration(snap.elapsed),
+            ),
+            Style::default().fg(t.fg_file),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("   Press Esc to cancel · Ctrl+c to quit", Style::default().fg(t.fg_muted))),
+    ];
+    let modal = centered_rect(68, 9, area);
+    frame.render_widget(Clear, modal);
+    let p = Paragraph::new(lines).style(t.modal_style()).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(t.bright_red)),
+    );
+    frame.render_widget(p, modal);
 }
 
 fn draw_scanning(frame: &mut Frame, area: Rect, app: &App) {

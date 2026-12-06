@@ -2,7 +2,7 @@
 
 use ratatui::style::Color;
 use scour::classify::{classify_path, is_protected, is_whole_unit};
-use scour::delete::{DeleteMode, collapse_nested, delete_nodes};
+use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
 use scour::model::{ScanProgress, Verdict};
 use scour::scanner::{ScanOptions, expand_summarized_node, scan};
@@ -300,4 +300,54 @@ bright_foreground = "#4c4f69"
     let default = Theme::default_palette();
     assert!(!default.is_omarchy);
     assert_eq!(default.accent, Color::Cyan);
+}
+
+#[test]
+fn parallel_delete_handles_symlinks_safely_and_supports_cancellation() {
+    let tmp = TempDir::new("par-del");
+    let outside = tmp.path().join("outside-keep");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("important.txt");
+    fs::write(&outside_file, b"keep me").unwrap();
+
+    let victim = tmp.path().join("node_modules");
+    for d in 0..4 {
+        let sub = victim.join(format!("pkg-{d}"));
+        fs::create_dir_all(&sub).unwrap();
+        for f in 0..32 {
+            fs::write(sub.join(format!("f-{f}.js")), b"data").unwrap();
+        }
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, victim.join("link-to-outside")).unwrap();
+
+    let progress = DeleteProgress::new(1);
+    remove_dir_parallel(&victim, &progress).expect("parallel delete succeeds");
+    assert!(!victim.exists());
+    assert!(outside_file.exists(), "symlink target must never be deleted");
+    assert!(progress.snapshot().files_removed >= 128);
+
+    let cancel_dir = tmp.path().join("cancel-target");
+    fs::create_dir_all(&cancel_dir).unwrap();
+    fs::write(cancel_dir.join("a.txt"), b"hello").unwrap();
+    let tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+    let cancel_id = tree
+        .nodes
+        .iter()
+        .find(|n| n.name == "cancel-target")
+        .unwrap()
+        .id;
+    let plan = plan_delete(&tree, &[cancel_id], DeleteMode::Permanent, false);
+    let cancel_progress = DeleteProgress::new(plan.items.len());
+    cancel_progress.cancel();
+    let outcome = execute_delete_plan(&plan, &cancel_progress);
+    assert!(outcome.cancelled);
+    assert!(outcome.succeeded.is_empty());
+    assert!(cancel_dir.exists(), "cancelled delete must not remove files");
 }
