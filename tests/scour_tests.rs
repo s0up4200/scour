@@ -593,8 +593,11 @@ fn macos_paths_classification_locks_and_tcc_skips() {
     assert!(!is_tcc_skip_dir(&home.join("Library/Caches/go-build"), &xdg));
 
     assert!(is_opaque_fast_sum(&home.join("Library/pnpm/global"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/.tools"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/package-manager-store"), &xdg));
     assert!(is_opaque_fast_sum(&home.join(".local/share/pnpm/global"), &xdg));
     assert!(is_opaque_fast_sum(&home.join(".t3/runtime"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join(".t3/tools"), &xdg));
     assert!(is_opaque_fast_sum(&home.join("Library/Application Support/Zed"), &xdg));
     assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Claude"), &xdg));
     assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Google"), &xdg));

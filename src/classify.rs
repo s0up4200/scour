@@ -434,7 +434,13 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                         if comps.next().is_none() {
                             return matches!(
                                 second_str.as_ref(),
-                                "caches" | "scratch" | "worktrees" | "logs" | "runtime" | "speech"
+                                "caches"
+                                    | "scratch"
+                                    | "worktrees"
+                                    | "logs"
+                                    | "runtime"
+                                    | "speech"
+                                    | "tools"
                             );
                         }
                     } else if comps.next().is_none() {
@@ -488,6 +494,14 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                 | "Library/Application Support/Cursor/CachedData"
                 | "Library/Application Support/Cursor/GPUCache"
         ) {
+            return true;
+        }
+        if let Some(pnpm_rel) = s
+            .strip_prefix("Library/pnpm/")
+            .or_else(|| s.strip_prefix(".local/share/pnpm/"))
+            && !pnpm_rel.is_empty()
+            && !pnpm_rel.contains('/')
+        {
             return true;
         }
         if let Some(app_rel) = s.strip_prefix("Library/Application Support/")
