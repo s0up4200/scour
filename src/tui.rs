@@ -295,10 +295,15 @@ impl App {
                 if self.quit_after_delete {
                     self.should_quit = true;
                 }
-            } else if let Some(next) = self.delete_queue.pop_front() {
-                self.launch_delete_batch(next.targets, next.mode, next.single_name);
-            } else if self.quit_after_delete {
-                self.should_quit = true;
+            } else {
+                while self.deleting.is_none()
+                    && let Some(next) = self.delete_queue.pop_front()
+                {
+                    let _ = self.launch_delete_batch(next.targets, next.mode, next.single_name);
+                }
+                if self.deleting.is_none() && self.quit_after_delete {
+                    self.should_quit = true;
+                }
             }
 
             let len = self.visible_nodes().len();
@@ -306,11 +311,30 @@ impl App {
         }
     }
 
+    fn is_in_flight(&self, tree: &DirTree, id: NodeId) -> bool {
+        if self.in_flight_delete.is_empty() {
+            return false;
+        }
+        let mut cursor = Some(id);
+        while let Some(nid) = cursor {
+            if self.in_flight_delete.contains(&nid) {
+                return true;
+            }
+            cursor = tree.node(nid).parent;
+        }
+        false
+    }
+
     fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
-        let filtered: Vec<NodeId> = targets
-            .into_iter()
-            .filter(|id| !self.in_flight_delete.contains(id))
-            .collect();
+        let filtered: Vec<NodeId> = {
+            let Some(tree) = &self.tree else {
+                return;
+            };
+            targets
+                .into_iter()
+                .filter(|&id| !self.is_in_flight(tree, id))
+                .collect()
+        };
         if filtered.is_empty() {
             return;
         }
@@ -334,6 +358,7 @@ impl App {
                 self.marked.remove(&item.id);
             }
             for &id in &filtered {
+                self.in_flight_delete.insert(id);
                 self.marked.remove(&id);
             }
             self.delete_queue.push_back(QueuedDelete {
@@ -350,7 +375,7 @@ impl App {
             );
             return;
         }
-        self.launch_delete_batch(filtered, mode, single_name);
+        let _ = self.launch_delete_batch(filtered, mode, single_name);
     }
 
     fn launch_delete_batch(
@@ -358,9 +383,9 @@ impl App {
         targets: Vec<NodeId>,
         mode: DeleteMode,
         single_name: Option<String>,
-    ) {
+    ) -> bool {
         let Some(tree) = &self.tree else {
-            return;
+            return false;
         };
         let plan = plan_delete(tree, &targets, mode, self.opts.dry_run);
         if plan.items.is_empty() {
@@ -373,7 +398,7 @@ impl App {
                 ..Default::default()
             };
             self.apply_delete_feedback(&summary, single_name.as_deref());
-            return;
+            return false;
         }
 
         let planned_ids: Vec<NodeId> = plan.items.iter().map(|i| i.id).collect();
@@ -382,6 +407,7 @@ impl App {
             self.marked.remove(&id);
         }
         for &id in &targets {
+            self.in_flight_delete.insert(id);
             self.marked.remove(&id);
         }
 
@@ -404,6 +430,7 @@ impl App {
         });
         let len = self.visible_nodes().len();
         self.clamp_item_selection(len);
+        true
     }
 
     fn current_category(&self) -> Category {
@@ -423,7 +450,7 @@ impl App {
         };
 
         if !self.in_flight_delete.is_empty() {
-            ids.retain(|id| !self.in_flight_delete.contains(id));
+            ids.retain(|&id| !self.is_in_flight(tree, id));
         }
 
         if self.filter != FilterMode::All {
