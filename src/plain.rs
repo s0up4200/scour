@@ -95,6 +95,15 @@ pub fn render_json(tree: &DirTree, opts: PlainOptions) -> Result<String, serde_j
 }
 
 pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
+    use std::io::Write;
+    let out = render_plain(tree, opts);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+}
+
+fn render_plain(tree: &DirTree, opts: PlainOptions) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(4096);
     let theme = Theme::detect();
     let c = Ansi::new(opts.color, &theme);
     let total = tree.disk.total_bytes;
@@ -106,7 +115,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
         0.0
     };
 
-    println!(
+    let _ = writeln!(
+        out,
         "{}scour{}  {}  {}({} files in {}){}",
         c.accent_bold,
         c.reset,
@@ -127,7 +137,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
         } else {
             &c.green
         };
-        println!(
+        let _ = writeln!(
+            out,
             "{}{}{}{}{}  {} / {} ({:.0}%) · {}{} free{}",
             bar_color,
             "█".repeat(filled),
@@ -144,7 +155,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
     }
 
     let reclaimable = tree.quick_clean_total();
-    println!(
+    let _ = writeln!(
+        out,
         "{}Reclaimable (LLM + Caches + Build Junk):{} {}{}{}\n",
         c.bold,
         c.reset,
@@ -153,13 +165,14 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
         c.reset,
     );
 
-    println!("{}Categories{}", c.bold, c.reset);
+    let _ = writeln!(out, "{}Categories{}", c.bold, c.reset);
     for &cat in &Category::DISJOINT {
         let sz = tree.category_size(cat);
         if sz == 0 {
             continue;
         }
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<15} {:>10}  {}{}{}",
             cat.label(),
             format::bytes(sz),
@@ -171,7 +184,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
 
     let focus = opts.focus.unwrap_or(Category::QuickClean);
     let items = tree.category_items(focus);
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}Top {} ({}){}",
         c.bold,
         focus.label(),
@@ -180,7 +194,7 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
     );
 
     if items.is_empty() {
-        println!("  {}Nothing found.{}", c.dim, c.reset);
+        let _ = writeln!(out, "  {}Nothing found.{}", c.dim, c.reset);
     } else {
         for id in items.into_iter().take(opts.top) {
             let n = tree.node(id);
@@ -196,7 +210,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
                 Verdict::Yours => &c.reset,
             };
             let age = format::short_age(n.mtime_secs, tree.now_secs);
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:>10}  {}{:<6}{}  {:<42}  {:>5}  {}{}{}",
                 format::bytes(n.size),
                 tag_color,
@@ -211,7 +226,8 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
             if focus != Category::QuickClean
                 && let Some(culprit) = tree.find_culprit(id, is_whole_unit)
             {
-                println!(
+                let _ = writeln!(
+                    out,
                     "              {}└ mostly in {}  {} ({}%){}",
                     c.dim,
                     culprit.relative,
@@ -224,9 +240,10 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
     }
 
     if !tree.system_hints.is_empty() && opts.focus.is_none() {
-        println!("\n{}System hints (read-only){}", c.bold, c.reset);
+        let _ = writeln!(out, "\n{}System hints (read-only){}", c.bold, c.reset);
         for hint in tree.system_hints.iter().take(6) {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:>10}  {:<28}  {}{}{}",
                 format::bytes(hint.size),
                 hint.path.display(),
@@ -236,6 +253,7 @@ pub fn print_plain(tree: &DirTree, opts: PlainOptions) {
             );
         }
     }
+    out
 }
 
 struct Ansi {

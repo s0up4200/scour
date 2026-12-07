@@ -17,7 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -122,6 +122,13 @@ struct ActiveDelete {
     rx: Receiver<DeleteBatchOutcome>,
     single_name: Option<String>,
     targets: Vec<NodeId>,
+    planned_ids: Vec<NodeId>,
+}
+
+struct QueuedDelete {
+    targets: Vec<NodeId>,
+    mode: DeleteMode,
+    single_name: Option<String>,
 }
 
 struct App {
@@ -131,6 +138,9 @@ struct App {
     tree: Option<DirTree>,
     scanning: Option<ActiveScan>,
     deleting: Option<ActiveDelete>,
+    delete_queue: VecDeque<QueuedDelete>,
+    in_flight_delete: HashSet<NodeId>,
+    quit_after_delete: bool,
     focus: FocusPane,
     selected_cat_idx: usize,
     nav_stack: Vec<NodeId>,
@@ -167,6 +177,9 @@ impl App {
             tree: None,
             scanning: None,
             deleting: None,
+            delete_queue: VecDeque::new(),
+            in_flight_delete: HashSet::new(),
+            quit_after_delete: false,
             focus: FocusPane::Items,
             selected_cat_idx,
             nav_stack: Vec::new(),
@@ -249,6 +262,14 @@ impl App {
         };
         if let Some(outcome) = finished {
             let active = self.deleting.take();
+            if let Some(a) = &active {
+                for id in &a.planned_ids {
+                    self.in_flight_delete.remove(id);
+                }
+                for id in &a.targets {
+                    self.in_flight_delete.remove(id);
+                }
+            }
             let succeeded_ids: Vec<NodeId> = outcome.succeeded.iter().map(|(id, _)| *id).collect();
             let summary = if let Some(tree) = self.tree.as_mut() {
                 apply_delete_outcome(tree, outcome)
@@ -267,20 +288,85 @@ impl App {
             }
             let single_name = active.and_then(|a| a.single_name);
             self.apply_delete_feedback(&summary, single_name.as_deref());
+
+            if summary.cancelled {
+                self.delete_queue.clear();
+                self.in_flight_delete.clear();
+                if self.quit_after_delete {
+                    self.should_quit = true;
+                }
+            } else if let Some(next) = self.delete_queue.pop_front() {
+                self.launch_delete_batch(next.targets, next.mode, next.single_name);
+            } else if self.quit_after_delete {
+                self.should_quit = true;
+            }
+
             let len = self.visible_nodes().len();
             self.clamp_item_selection(len);
         }
     }
 
     fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
-        if self.deleting.is_some() {
+        let filtered: Vec<NodeId> = targets
+            .into_iter()
+            .filter(|id| !self.in_flight_delete.contains(id))
+            .collect();
+        if filtered.is_empty() {
             return;
         }
+        if self.deleting.is_some() {
+            let Some(tree) = &self.tree else {
+                return;
+            };
+            let plan = plan_delete(tree, &filtered, mode, self.opts.dry_run);
+            if plan.items.is_empty() {
+                let summary = DeleteSummary {
+                    protected_skipped: plan.protected_skipped,
+                    dry_run: self.opts.dry_run,
+                    ..Default::default()
+                };
+                self.apply_delete_feedback(&summary, single_name.as_deref());
+                return;
+            }
+            let queued_count = plan.items.len();
+            for item in &plan.items {
+                self.in_flight_delete.insert(item.id);
+                self.marked.remove(&item.id);
+            }
+            for &id in &filtered {
+                self.marked.remove(&id);
+            }
+            self.delete_queue.push_back(QueuedDelete {
+                targets: filtered,
+                mode,
+                single_name,
+            });
+            let len = self.visible_nodes().len();
+            self.clamp_item_selection(len);
+            self.set_flash(
+                format!("Queued {queued_count} item(s) for background cleanup"),
+                false,
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        self.launch_delete_batch(filtered, mode, single_name);
+    }
+
+    fn launch_delete_batch(
+        &mut self,
+        targets: Vec<NodeId>,
+        mode: DeleteMode,
+        single_name: Option<String>,
+    ) {
         let Some(tree) = &self.tree else {
             return;
         };
         let plan = plan_delete(tree, &targets, mode, self.opts.dry_run);
         if plan.items.is_empty() {
+            for id in &targets {
+                self.in_flight_delete.remove(id);
+            }
             let summary = DeleteSummary {
                 protected_skipped: plan.protected_skipped,
                 dry_run: self.opts.dry_run,
@@ -288,6 +374,15 @@ impl App {
             };
             self.apply_delete_feedback(&summary, single_name.as_deref());
             return;
+        }
+
+        let planned_ids: Vec<NodeId> = plan.items.iter().map(|i| i.id).collect();
+        for &id in &planned_ids {
+            self.in_flight_delete.insert(id);
+            self.marked.remove(&id);
+        }
+        for &id in &targets {
+            self.marked.remove(&id);
         }
 
         let progress = Arc::new(DeleteProgress::new(plan.items.len()));
@@ -305,7 +400,10 @@ impl App {
             rx,
             single_name,
             targets,
+            planned_ids,
         });
+        let len = self.visible_nodes().len();
+        self.clamp_item_selection(len);
     }
 
     fn current_category(&self) -> Category {
@@ -323,6 +421,10 @@ impl App {
         } else {
             tree.category_items(self.current_category())
         };
+
+        if !self.in_flight_delete.is_empty() {
+            ids.retain(|id| !self.in_flight_delete.contains(id));
+        }
 
         if self.filter != FilterMode::All {
             ids.retain(|&id| self.filter.matches(tree.node(id).verdict));
@@ -396,7 +498,7 @@ impl App {
             .marked
             .iter()
             .copied()
-            .filter(|&id| !tree.node(id).deleted)
+            .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
             .collect();
         let collapsed = collapse_nested(tree, &ids);
         let bytes: u64 = collapsed.iter().map(|&id| tree.node(id).size).sum();
@@ -414,13 +516,27 @@ impl App {
             if let Some(active) = &self.deleting {
                 active.progress.cancel();
             }
+            self.delete_queue.clear();
             self.should_quit = true;
             return;
         }
 
-        if let Some(active) = &self.deleting {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            if let Some(active) = &self.deleting {
                 active.progress.cancel();
+                self.delete_queue.clear();
+                self.set_flash("Cancelling background cleanup...".to_string(), true, Duration::from_secs(3));
+            }
+            return;
+        }
+
+        if self.quit_after_delete {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                if let Some(active) = &self.deleting {
+                    active.progress.cancel();
+                }
+                self.delete_queue.clear();
+                self.should_quit = true;
             }
             return;
         }
@@ -476,7 +592,13 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.deleting.is_some() {
+                    self.quit_after_delete = true;
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Tab => {
                 self.focus = match self.focus {
@@ -485,8 +607,16 @@ impl App {
                 };
             }
             KeyCode::Char('r') => {
-                self.start_scan();
-                self.set_flash("Rescanning...".to_string(), false, Duration::from_secs(2));
+                if self.deleting.is_some() {
+                    self.set_flash(
+                        "Cleanup running in background — wait or press Ctrl+x to cancel before rescanning".to_string(),
+                        true,
+                        Duration::from_secs(3),
+                    );
+                } else {
+                    self.start_scan();
+                    self.set_flash("Rescanning...".to_string(), false, Duration::from_secs(2));
+                }
             }
             KeyCode::Char('/') => {
                 self.search_active = true;
@@ -663,15 +793,15 @@ impl App {
         let Some(id) = self.selected_node(&visible) else {
             return;
         };
-        let (is_dir, is_summarized) = match &self.tree {
+        let (is_dir, needs_expand) = match &self.tree {
             Some(t) => {
                 let n = t.node(id);
-                (n.is_dir, n.summarized)
+                (n.is_dir, n.summarized || n.partial_files)
             }
             None => return,
         };
         if is_dir {
-            if is_summarized && let Some(tree) = self.tree.as_mut() {
+            if needs_expand && let Some(tree) = self.tree.as_mut() {
                 expand_summarized_node(tree, id);
             }
             self.nav_stack.push(id);
@@ -768,7 +898,7 @@ impl App {
             .marked
             .iter()
             .copied()
-            .filter(|&id| !tree.node(id).deleted)
+            .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
             .collect();
         let targets = collapse_nested(tree, &ids);
         if targets.is_empty() {
@@ -981,7 +1111,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     draw_detail_bar(frame, chunks[2], app);
     draw_footer(frame, chunks[3], app);
 
-    if app.deleting.is_some() {
+    if app.quit_after_delete && app.deleting.is_some() {
         draw_deleting_modal(frame, area, app);
     } else {
         match app.overlay.clone() {
@@ -1006,9 +1136,9 @@ fn draw_deleting_modal(frame: &mut Frame, area: Rect, app: &App) {
         " Deleting "
     };
     let status = if snap.cancelled {
-        "Cancelling deletion..."
+        "Cancelling cleanup..."
     } else {
-        "Deleting in background (parallel)..."
+        "Finishing background cleanup before exit..."
     };
     let target = truncate_middle(&snap.current_target, 54);
     let lines = vec![
@@ -1029,7 +1159,7 @@ fn draw_deleting_modal(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(t.fg_file),
         )),
         Line::from(""),
-        Line::from(Span::styled("   Press Esc to cancel · Ctrl+c to quit", Style::default().fg(t.fg_muted))),
+        Line::from(Span::styled("   Press Esc or q to cancel & quit now", Style::default().fg(t.fg_muted))),
     ];
     let modal = centered_rect(68, 9, area);
     frame.render_widget(Clear, modal);
@@ -1085,6 +1215,37 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let t = &app.theme;
+    if let Some(active) = &app.deleting {
+        const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spin = SPINNER[app.tick % SPINNER.len()];
+        let snap = active.progress.snapshot();
+        let queued = app.delete_queue.len();
+        let q_text = if queued > 0 {
+            format!(" (+{queued} queued)")
+        } else {
+            String::new()
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(
+                    " {spin} Cleaning {} ({}/{} · {} files · {}){q_text} ",
+                    truncate_middle(&snap.current_target, 26),
+                    snap.items_done,
+                    snap.items_total,
+                    format::count(snap.files_removed),
+                    format::duration(snap.elapsed),
+                ),
+                Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  keep browsing or mark more · [Ctrl+x] cancel clean",
+                Style::default().fg(t.fg_file),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let (marked_count, marked_bytes) = app.marked_stats();
     let total = tree.disk.total_bytes;
     let used = tree.disk.used_bytes;
@@ -1117,6 +1278,25 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         top_spans.push(Span::styled(
             "  [DRY-RUN]",
             Style::default().fg(t.badge_fg).bg(t.yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(active) = &app.deleting {
+        const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spin = SPINNER[app.tick % SPINNER.len()];
+        let snap = active.progress.snapshot();
+        let queued = app.delete_queue.len();
+        let q_suffix = if queued > 0 {
+            format!(" +{queued} queued")
+        } else {
+            String::new()
+        };
+        top_spans.push(Span::styled(
+            format!(
+                "  [{spin} CLEANING {} files · {}{q_suffix}]",
+                format::count(snap.files_removed),
+                truncate_middle(&snap.current_target, 22),
+            ),
+            Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
         ));
     }
     if marked_count > 0 {
@@ -1506,6 +1686,37 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    if let Some(active) = &app.deleting {
+        const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spin = SPINNER[app.tick % SPINNER.len()];
+        let snap = active.progress.snapshot();
+        let queued = app.delete_queue.len();
+        let q_text = if queued > 0 {
+            format!(" (+{queued} queued)")
+        } else {
+            String::new()
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(
+                    " {spin} Cleaning {} ({}/{} · {} files · {}){q_text} ",
+                    truncate_middle(&snap.current_target, 26),
+                    snap.items_done,
+                    snap.items_total,
+                    format::count(snap.files_removed),
+                    format::duration(snap.elapsed),
+                ),
+                Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  keep browsing or mark more · [Ctrl+x] cancel clean",
+                Style::default().fg(t.fg_file),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let (marked_count, marked_bytes) = app.marked_stats();
     let line = if marked_count > 0 {
         Line::from(vec![
@@ -1641,8 +1852,9 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  M (Shift+m)       Mark visible caches & junk (skips agent sessions/worktrees)"),
         Line::from("  u                 Clear all marks"),
         Line::from("  x                 Review & delete all marked items"),
-        Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (smart mode)"),
+        Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (non-blocking)"),
         Line::from("  Shift+Del / Alt+D Permanent delete RIGHT AWAY (bypasses Trash)"),
+        Line::from("  Ctrl+x            Cancel background cleanup in progress"),
         Line::from(""),
         Line::from(Span::styled(" Safety", Style::default().fg(t.green).add_modifier(Modifier::BOLD))),
         Line::from("  LLM/cache/junk/Trash delete permanently to free disk immediately."),

@@ -67,7 +67,10 @@ fn main() -> ExitCode {
         };
         if cli.json {
             match plain::render_json(&tree, opts) {
-                Ok(text) => println!("{text}"),
+                Ok(text) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "{text}");
+                }
                 Err(err) => {
                     eprintln!("scour: json error: {err}");
                     return ExitCode::FAILURE;

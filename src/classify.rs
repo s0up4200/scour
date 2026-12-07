@@ -223,6 +223,15 @@ pub fn is_whole_unit(path: &Path) -> bool {
     )
 }
 
+pub fn is_installer_name(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    INSTALLER_EXTS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
 pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -230,8 +239,9 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "node_modules" | ".git" | "__pycache__" | ".next" | ".nuxt" | ".turbo" | ".parcel-cache" | ".venv" | "venv"
-    ) {
+        "node_modules" | ".git" | ".venv" | "venv" | "pods"
+    ) || BUILD_CACHE_NAMES.contains(&lower.as_str())
+    {
         return true;
     }
     if lower == "target" && is_rust_target(path) {
@@ -239,55 +249,79 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     }
     if let Ok(rel) = path.strip_prefix(&xdg.cache) {
         let mut comps = rel.components();
-        if let Some(first) = comps.next()
-            && comps.next().is_none()
-        {
-            let f = first.as_os_str().to_string_lossy().to_ascii_lowercase();
-            if matches!(
-                f.as_str(),
-                "go-build"
-                    | "go-mod"
-                    | "node-compile-cache"
-                    | "pnpm"
-                    | "bun"
-                    | ".bun"
-                    | "uv"
-                    | "pip"
-                    | "mise"
-                    | "golangci-lint"
-                    | "staticcheck"
-                    | "ms-playwright"
-                    | "puppeteer"
-                    | "chromium"
-                    | "chromium-headless"
-                    | "mozilla"
-                    | "mesa_shader_cache"
-                    | "mesa_shader_cache_db"
-                    | "claude-cli-nodejs"
-                    | "cursor-compile-cache"
-                    | "huggingface"
-                    | "torch"
-                    | "transformers"
-            ) || f.ends_with("-target")
-            {
-                return true;
-            }
+        if comps.next().is_some() && comps.next().is_none() {
+            return true;
+        }
+    }
+    if let Ok(rel) = path.strip_prefix(&xdg.trash_files) {
+        let mut comps = rel.components();
+        if comps.next().is_some() && comps.next().is_none() {
+            return true;
         }
     }
     if let Ok(rel) = path.strip_prefix(&xdg.home) {
+        let mut comps = rel.components();
+        if let Some(first) = comps.next() {
+            let first_str = first.as_os_str().to_string_lossy();
+            if is_agent_container_name(&first_str) {
+                if let Some(second) = comps.next() {
+                    let second_str = second.as_os_str().to_string_lossy();
+                    if first_str == ".t3" {
+                        if second_str == "userdata" {
+                            if let Some(third) = comps.next() {
+                                let third_str = third.as_os_str().to_string_lossy();
+                                if third_str == "logs" && comps.next().is_none() {
+                                    return true;
+                                }
+                                if third_str == "providers" && (lower == "brain" || lower == "logs") {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        if comps.next().is_none() {
+                            return matches!(
+                                second_str.as_ref(),
+                                "caches" | "scratch" | "worktrees" | "logs"
+                            );
+                        }
+                    } else if comps.next().is_none() {
+                        return true;
+                    }
+                }
+            }
+        }
         let s = rel.to_string_lossy();
         if matches!(
             s.as_ref(),
             ".local/share/pnpm/store"
                 | ".local/share/uv/cache"
+                | ".local/share/vitest"
+                | ".local/share/mise"
+                | ".local/share/zed"
+                | ".local/share/nvim"
+                | ".local/share/containers"
+                | ".local/share/flatpak"
                 | ".bun/install/cache"
                 | ".npm/_cacache"
                 | ".cargo/registry/cache"
                 | ".cargo/registry/src"
                 | ".cargo/git/checkouts"
-                | "go/pkg/mod/cache"
                 | ".rustup/toolchains"
+                | ".mozilla"
+                | ".config/chromium"
+                | ".config/google-chrome"
+                | ".config/BraveSoftware"
+                | ".config/vivaldi"
+                | ".ssh"
+                | ".gnupg"
         ) {
+            return true;
+        }
+        if let Some(mod_rel) = s.strip_prefix("go/pkg/mod/")
+            && !mod_rel.is_empty()
+            && !mod_rel.contains('/')
+        {
             return true;
         }
     }

@@ -127,6 +127,7 @@ pub struct Node {
     pub reason: String,
     pub children: Vec<NodeId>,
     pub summarized: bool,
+    pub partial_files: bool,
     pub deleted: bool,
 }
 

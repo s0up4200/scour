@@ -5,9 +5,27 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use rustix::fd::OwnedFd;
+#[cfg(unix)]
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir, fchmod, openat, unlinkat};
+#[cfg(target_os = "linux")]
+use rustix::fs::fstatfs;
+#[cfg(unix)]
+use std::cell::RefCell;
+#[cfg(unix)]
+use std::ffi::CStr;
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+
+#[cfg(unix)]
+const DEL_DIR_BUF_BYTES: usize = 65_536;
+#[cfg(target_os = "linux")]
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteMode {
@@ -125,6 +143,89 @@ pub struct DeleteSnapshot {
     pub elapsed: Duration,
 }
 
+fn btrfs_delete_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("scour-del-btrfs-{i}"))
+            .build()
+            .expect("build btrfs delete pool")
+    })
+}
+
+fn fast_delete_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cpus.clamp(4, 16))
+            .thread_name(|i| format!("scour-del-{i}"))
+            .build()
+            .expect("build delete pool")
+    })
+}
+
+#[cfg(unix)]
+thread_local! {
+    static DEL_BUF_POOL: RefCell<Vec<Vec<MaybeUninit<u8>>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(unix)]
+fn take_del_buf() -> Vec<MaybeUninit<u8>> {
+    DEL_BUF_POOL.with(|pool| {
+        pool.borrow_mut()
+            .pop()
+            .unwrap_or_else(|| vec![MaybeUninit::uninit(); DEL_DIR_BUF_BYTES])
+    })
+}
+
+#[cfg(unix)]
+fn return_del_buf(buf: Vec<MaybeUninit<u8>>) {
+    DEL_BUF_POOL.with(|pool| {
+        let mut p = pool.borrow_mut();
+        if p.len() < 4 {
+            p.push(buf);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn is_btrfs_fd(fd: &OwnedFd) -> bool {
+    fstatfs(fd)
+        .map(|s| s.f_type == BTRFS_SUPER_MAGIC)
+        .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_btrfs_fd(_fd: &OwnedFd) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_btrfs_path(path: &Path) -> bool {
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    openat(
+        CWD,
+        target,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(|fd| is_btrfs_fd(&fd))
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_btrfs_path(_path: &Path) -> bool {
+    false
+}
+
 pub fn effective_action(tree: &DirTree, id: NodeId, mode: DeleteMode) -> EffectiveAction {
     match mode {
         DeleteMode::Permanent => EffectiveAction::Permanent,
@@ -206,35 +307,86 @@ pub fn execute_delete_plan(plan: &DeletePlan, progress: &DeleteProgress) -> Dele
         updated_disk: None,
     };
 
-    for item in &plan.items {
-        if progress.is_cancelled() {
-            outcome.cancelled = true;
-            break;
-        }
-        progress.set_current_target(&item.display_name);
-        let res = if plan.dry_run {
-            progress.files_removed.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        } else {
-            execute_fs_delete(&item.path, item.action, progress)
-        };
-        match res {
-            Ok(()) => {
-                outcome.succeeded.push((item.id, item.action));
-            }
-            Err(err) => {
-                if progress.is_cancelled() {
-                    outcome.cancelled = true;
-                    break;
-                }
-                outcome.errors.push(format!("{}: {err}", item.path.display()));
-            }
-        }
-        progress.items_done.fetch_add(1, Ordering::Relaxed);
+    if plan.items.is_empty() {
+        return outcome;
     }
 
+    if plan.dry_run {
+        for item in &plan.items {
+            if progress.is_cancelled() {
+                outcome.cancelled = true;
+                break;
+            }
+            progress.set_current_target(&item.display_name);
+            progress.files_removed.fetch_add(1, Ordering::Relaxed);
+            outcome.succeeded.push((item.id, item.action));
+            progress.items_done.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome.files_removed = progress.files_removed.load(Ordering::Relaxed);
+        return outcome;
+    }
+
+    let pool = if is_btrfs_path(&plan.scan_path) {
+        btrfs_delete_pool()
+    } else {
+        fast_delete_pool()
+    };
+
+    let succeeded: Mutex<Vec<(NodeId, EffectiveAction)>> =
+        Mutex::new(Vec::with_capacity(plan.items.len()));
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pool.install(|| {
+        if plan.items.len() >= 2 {
+            plan.items.par_iter().for_each(|item| {
+                if progress.is_cancelled() {
+                    return;
+                }
+                progress.set_current_target(&item.display_name);
+                match execute_fs_delete_in_pool(&item.path, item.action, progress) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = succeeded.lock() {
+                            guard.push((item.id, item.action));
+                        }
+                    }
+                    Err(err) => {
+                        if !progress.is_cancelled()
+                            && let Ok(mut guard) = errors.lock()
+                        {
+                            guard.push(format!("{}: {err}", item.path.display()));
+                        }
+                    }
+                }
+                progress.items_done.fetch_add(1, Ordering::Relaxed);
+            });
+        } else {
+            let item = &plan.items[0];
+            if !progress.is_cancelled() {
+                progress.set_current_target(&item.display_name);
+                match execute_fs_delete_in_pool(&item.path, item.action, progress) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = succeeded.lock() {
+                            guard.push((item.id, item.action));
+                        }
+                    }
+                    Err(err) => {
+                        if !progress.is_cancelled()
+                            && let Ok(mut guard) = errors.lock()
+                        {
+                            guard.push(format!("{}: {err}", item.path.display()));
+                        }
+                    }
+                }
+                progress.items_done.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    outcome.succeeded = succeeded.into_inner().unwrap_or_default();
+    outcome.errors = errors.into_inner().unwrap_or_default();
+    outcome.cancelled = progress.is_cancelled();
     outcome.files_removed = progress.files_removed.load(Ordering::Relaxed);
-    if !plan.dry_run && (!outcome.succeeded.is_empty() || outcome.files_removed > 0) {
+    if !outcome.succeeded.is_empty() || outcome.files_removed > 0 {
         outcome.updated_disk = Some(query_disk_stats(&plan.scan_path));
     }
     outcome
@@ -285,7 +437,7 @@ pub fn delete_nodes(
     apply_delete_outcome(tree, outcome)
 }
 
-fn execute_fs_delete(
+fn execute_fs_delete_in_pool(
     path: &Path,
     action: EffectiveAction,
     progress: &DeleteProgress,
@@ -298,7 +450,7 @@ fn execute_fs_delete(
                 progress.files_removed.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             } else {
-                remove_dir_parallel(path, progress)
+                remove_dir_in_pool(path, progress)
             }
         }
         EffectiveAction::Trash => {
@@ -310,6 +462,241 @@ fn execute_fs_delete(
 }
 
 pub fn remove_dir_parallel(path: &Path, progress: &DeleteProgress) -> Result<(), String> {
+    if progress.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let pool = if is_btrfs_path(path) {
+        btrfs_delete_pool()
+    } else {
+        fast_delete_pool()
+    };
+    pool.install(|| remove_dir_in_pool(path, progress))
+}
+
+#[cfg(unix)]
+fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), String> {
+    if progress.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let dir_fd = match openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+            let _ = rustix::fs::chmodat(CWD, path, Mode::RWXU, AtFlags::empty());
+            openat(
+                CWD,
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    unlink_dir_fd(dir_fd, progress)?;
+    if progress.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn unlink_dir_fd(dir_fd: OwnedFd, progress: &DeleteProgress) -> Result<(), String> {
+    if progress.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+
+    let mut arena = Vec::with_capacity(2048);
+    let mut files: Vec<(u64, u32, u32)> = Vec::new();
+    let mut subdirs: Vec<(u64, u32, u32)> = Vec::new();
+    let mut unknowns: Vec<(u64, u32, u32)> = Vec::new();
+
+    let mut buf = take_del_buf();
+    let mut iter = RawDir::new(&dir_fd, &mut buf);
+    while let Some(entry_res) = iter.next() {
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let cname = entry.file_name();
+        let raw = cname.to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let start = arena.len() as u32;
+        arena.extend_from_slice(cname.to_bytes_with_nul());
+        let end = arena.len() as u32;
+        let ino = entry.ino();
+        match entry.file_type() {
+            FileType::Directory => subdirs.push((ino, start, end)),
+            FileType::Unknown => unknowns.push((ino, start, end)),
+            _ => files.push((ino, start, end)),
+        }
+    }
+    drop(iter);
+    return_del_buf(buf);
+
+    if files.len() > 1 {
+        files.sort_unstable_by_key(|x| x.0);
+    }
+    if subdirs.len() > 1 {
+        subdirs.sort_unstable_by_key(|x| x.0);
+    }
+
+    let mut chmod_done = false;
+    let mut batch_removed = 0u64;
+    for (idx, &(_, start, end)) in files.iter().enumerate() {
+        if (idx & 63) == 0 && progress.is_cancelled() {
+            if batch_removed > 0 {
+                progress
+                    .files_removed
+                    .fetch_add(batch_removed, Ordering::Relaxed);
+            }
+            return Err("cancelled".to_string());
+        }
+        let cname = CStr::from_bytes_with_nul(&arena[start as usize..end as usize])
+            .expect("valid nul-terminated name");
+        match unlinkat(&dir_fd, cname, AtFlags::empty()) {
+            Ok(()) => {
+                batch_removed += 1;
+                if batch_removed >= 256 {
+                    progress
+                        .files_removed
+                        .fetch_add(batch_removed, Ordering::Relaxed);
+                    batch_removed = 0;
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) if !chmod_done => {
+                chmod_done = true;
+                let _ = fchmod(&dir_fd, Mode::RWXU);
+                match unlinkat(&dir_fd, cname, AtFlags::empty()) {
+                    Ok(()) => batch_removed += 1,
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(err) => {
+                        if batch_removed > 0 {
+                            progress
+                                .files_removed
+                                .fetch_add(batch_removed, Ordering::Relaxed);
+                        }
+                        return Err(err.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                if batch_removed > 0 {
+                    progress
+                        .files_removed
+                        .fetch_add(batch_removed, Ordering::Relaxed);
+                }
+                return Err(err.to_string());
+            }
+        }
+    }
+    if batch_removed > 0 {
+        progress
+            .files_removed
+            .fetch_add(batch_removed, Ordering::Relaxed);
+    }
+
+    for &(ino, start, end) in &unknowns {
+        if progress.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let cname = CStr::from_bytes_with_nul(&arena[start as usize..end as usize])
+            .expect("valid nul-terminated name");
+        match unlinkat(&dir_fd, cname, AtFlags::empty()) {
+            Ok(()) => {
+                progress.files_removed.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) => {
+                subdirs.push((ino, start, end));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    if progress.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+
+    let remove_sub = |start: u32, end: u32| -> Result<(), String> {
+        if progress.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let cname = CStr::from_bytes_with_nul(&arena[start as usize..end as usize])
+            .expect("valid nul-terminated name");
+        let child_fd = match openat(
+            &dir_fd,
+            cname,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+                let _ = rustix::fs::chmodat(&dir_fd, cname, Mode::RWXU, AtFlags::empty());
+                openat(
+                    &dir_fd,
+                    cname,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )
+                .map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        unlink_dir_fd(child_fd, progress)?;
+        if progress.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        match unlinkat(&dir_fd, cname, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+                let _ = fchmod(&dir_fd, Mode::RWXU);
+                match unlinkat(&dir_fd, cname, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    };
+
+    if subdirs.len() >= 2 {
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        subdirs.par_iter().for_each(|&(_, start, end)| {
+            if progress.is_cancelled() {
+                return;
+            }
+            if let Err(err) = remove_sub(start, end)
+                && !progress.is_cancelled()
+                && let Ok(mut guard) = first_err.lock()
+                && guard.is_none()
+            {
+                *guard = Some(err);
+            }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
+    } else if subdirs.len() == 1 {
+        let (_, start, end) = subdirs[0];
+        remove_sub(start, end)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), String> {
     if progress.is_cancelled() {
         return Err("cancelled".to_string());
     }
@@ -326,56 +713,22 @@ pub fn remove_dir_parallel(path: &Path, progress: &DeleteProgress) -> Result<(),
         }
     }
 
-    if files.len() >= 16 {
-        let removed_count = AtomicU64::new(0);
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        files.par_iter().for_each(|file_path| {
-            if progress.is_cancelled() {
-                return;
+    let mut removed = 0u64;
+    for file_path in &files {
+        if progress.is_cancelled() {
+            if removed > 0 {
+                progress.files_removed.fetch_add(removed, Ordering::Relaxed);
             }
-            match fs::remove_file(file_path) {
-                Ok(()) => {
-                    removed_count.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    if let Ok(mut guard) = first_err.lock()
-                        && guard.is_none()
-                    {
-                        *guard = Some(err.to_string());
-                    }
-                }
-            }
-        });
-        let removed = removed_count.load(Ordering::Relaxed);
-        if removed > 0 {
-            progress.files_removed.fetch_add(removed, Ordering::Relaxed);
+            return Err("cancelled".to_string());
         }
-        if let Some(err) = first_err.into_inner().ok().flatten() {
-            return Err(err);
-        }
-    } else {
-        let mut removed = 0u64;
-        for file_path in &files {
-            if progress.is_cancelled() {
-                if removed > 0 {
-                    progress.files_removed.fetch_add(removed, Ordering::Relaxed);
-                }
-                return Err("cancelled".to_string());
-            }
-            match fs::remove_file(file_path) {
-                Ok(()) => removed += 1,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-        if removed > 0 {
-            progress.files_removed.fetch_add(removed, Ordering::Relaxed);
+        match fs::remove_file(file_path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
         }
     }
-
-    if progress.is_cancelled() {
-        return Err("cancelled".to_string());
+    if removed > 0 {
+        progress.files_removed.fetch_add(removed, Ordering::Relaxed);
     }
 
     if subdirs.len() >= 2 {
@@ -384,7 +737,7 @@ pub fn remove_dir_parallel(path: &Path, progress: &DeleteProgress) -> Result<(),
             if progress.is_cancelled() {
                 return;
             }
-            if let Err(err) = remove_dir_parallel(sub, progress)
+            if let Err(err) = remove_dir_in_pool(sub, progress)
                 && !progress.is_cancelled()
                 && let Ok(mut guard) = first_err.lock()
                 && guard.is_none()
@@ -397,7 +750,7 @@ pub fn remove_dir_parallel(path: &Path, progress: &DeleteProgress) -> Result<(),
         }
     } else {
         for sub in &subdirs {
-            remove_dir_parallel(sub, progress)?;
+            remove_dir_in_pool(sub, progress)?;
         }
     }
 

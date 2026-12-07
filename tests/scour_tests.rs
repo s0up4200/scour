@@ -374,3 +374,78 @@ fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
     assert!(!is_bulk_mark_safe(&home.join("Documents"), Verdict::Yours, &xdg));
     assert!(!is_bulk_mark_safe(&home.join(".claude/.credentials.json"), Verdict::Protected, &xdg));
 }
+
+#[test]
+fn fast_scanner_keeps_deep_installers_and_culprits_and_expands_partial_files() {
+    let tmp = TempDir::new("partial-files");
+    let deep = tmp.path().join("a/b/c");
+    fs::create_dir_all(&deep).unwrap();
+    for i in 0..20 {
+        fs::write(deep.join(format!("small_{i:02}.txt")), vec![b'x'; 256]).unwrap();
+    }
+    fs::write(deep.join("installer.deb"), vec![b'd'; 4096]).unwrap();
+    fs::write(deep.join("giant.bin"), vec![b'g'; 1_500_000]).unwrap();
+
+    let mut tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+
+    assert_eq!(tree.node(tree.root).file_count, 22);
+    let c_id = tree.nodes.iter().find(|n| n.name == "c").expect("c dir").id;
+    assert_eq!(tree.node(c_id).file_count, 22);
+    assert!(tree.node(c_id).partial_files);
+    assert!(tree.nodes.iter().any(|n| n.name == "installer.deb"));
+    assert!(tree.nodes.iter().any(|n| n.name == "giant.bin"));
+
+    let culprit = tree
+        .find_culprit(tree.root, is_whole_unit)
+        .expect("should find giant.bin culprit");
+    assert_eq!(culprit.relative, "a/b/c/giant.bin");
+
+    expand_summarized_node(&mut tree, c_id);
+    assert!(!tree.node(c_id).partial_files);
+    assert_eq!(tree.node(c_id).children.len(), 22);
+}
+
+#[test]
+fn fast_delete_removes_readonly_dirs_and_parallel_targets() {
+    let tmp = TempDir::new("readonly-del");
+    let target_a = tmp.path().join("target_a");
+    let target_b = tmp.path().join("target_b");
+    let ro_sub = target_a.join("mod_cache/sub");
+    fs::create_dir_all(&ro_sub).unwrap();
+    fs::create_dir_all(&target_b).unwrap();
+    let ro_file = ro_sub.join("pkg.zip");
+    fs::write(&ro_file, vec![1u8; 4096]).unwrap();
+    for i in 0..32 {
+        fs::write(target_b.join(format!("f_{i}.dat")), vec![2u8; 1024]).unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let mut tree = scan(
+        &ScanOptions {
+            path: Some(tmp.path().to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    );
+    let id_a = tree.nodes.iter().find(|n| n.name == "target_a").unwrap().id;
+    let id_b = tree.nodes.iter().find(|n| n.name == "target_b").unwrap().id;
+
+    let res = delete_nodes(&mut tree, &[id_a, id_b], DeleteMode::Permanent, false);
+    assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+    assert_eq!(res.deleted_count, 2);
+    assert!(res.files_removed >= 33);
+    assert!(!target_a.exists());
+    assert!(!target_b.exists());
+}

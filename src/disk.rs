@@ -1,6 +1,7 @@
 use crate::model::DiskStats;
 use std::env;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,28 @@ impl XdgDirs {
     }
 }
 
+#[cfg(unix)]
+pub fn query_disk_stats(path: &Path) -> DiskStats {
+    let Ok(stat) = rustix::fs::statvfs(path) else {
+        return DiskStats::default();
+    };
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let free_bytes = stat.f_bfree.saturating_mul(frsize);
+    let available_bytes = stat.f_bavail.saturating_mul(frsize);
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    DiskStats {
+        total_bytes,
+        used_bytes,
+        available_bytes,
+    }
+}
+
+#[cfg(not(unix))]
 pub fn query_disk_stats(path: &Path) -> DiskStats {
     if let Some(stats) = run_df_bytes(path) {
         return stats;
@@ -54,6 +77,7 @@ pub fn query_disk_stats(path: &Path) -> DiskStats {
     DiskStats::default()
 }
 
+#[cfg(not(unix))]
 fn run_df_bytes(path: &Path) -> Option<DiskStats> {
     let out = Command::new("df")
         .arg("-B1")
@@ -79,6 +103,7 @@ fn run_df_bytes(path: &Path) -> Option<DiskStats> {
     })
 }
 
+#[cfg(not(unix))]
 fn run_df_posix(path: &Path) -> Option<DiskStats> {
     let out = Command::new("df").arg("-Pk").arg(path).output().ok()?;
     if !out.status.success() {
