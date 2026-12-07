@@ -214,12 +214,13 @@ impl App {
         self.scanning = Some(ActiveScan { progress, rx });
     }
 
-    fn poll_scan(&mut self) {
+    fn poll_scan(&mut self) -> bool {
         let finished = if let Some(active) = &self.scanning {
             active.rx.try_recv().ok()
         } else {
             None
         };
+        let landed = finished.is_some();
         if let Some(tree) = finished {
             let single = tree.single_path_mode;
             let root = tree.root;
@@ -252,6 +253,7 @@ impl App {
                 Duration::from_secs(4),
             );
         }
+        landed
     }
 
     fn poll_delete(&mut self) {
@@ -458,12 +460,12 @@ impl App {
         }
 
         if !self.search_query.is_empty() {
-            let q = self.search_query.to_ascii_lowercase();
+            let query = self.search_query.as_str();
             ids.retain(|&id| {
                 let n = tree.node(id);
-                n.name.to_ascii_lowercase().contains(&q)
-                    || n.path.to_string_lossy().to_ascii_lowercase().contains(&q)
-                    || n.reason.to_ascii_lowercase().contains(&q)
+                contains_ignore_ascii_case(&n.name, query)
+                    || contains_ignore_ascii_case(&n.path.to_string_lossy(), query)
+                    || contains_ignore_ascii_case(&n.reason, query)
             });
         }
 
@@ -480,12 +482,8 @@ impl App {
                 });
             }
             SortMode::Name => {
-                ids.sort_unstable_by(|a, b| {
-                    tree.node(*a)
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&tree.node(*b).name.to_ascii_lowercase())
-                });
+                let lowercase = |id: &NodeId| tree.node(*id).name.bytes().map(|b| b.to_ascii_lowercase());
+                ids.sort_unstable_by(|a, b| lowercase(a).cmp(lowercase(b)));
             }
         }
         ids
@@ -1066,6 +1064,8 @@ impl Drop for TerminalGuard {
     }
 }
 
+const SCAN_RESULT_CHECK: Duration = Duration::from_millis(5);
+
 pub fn run(opts: TuiOptions) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -1087,15 +1087,28 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
         app.tick = app.tick.wrapping_add(1);
         terminal.draw(|frame| draw_ui(frame, &mut app))?;
 
-        let poll_ms = if app.scanning.is_some() || app.deleting.is_some() {
+        let frame_ms = if app.scanning.is_some() || app.deleting.is_some() {
             50
         } else {
             150
         };
-        if event::poll(Duration::from_millis(poll_ms))?
-            && let Event::Key(key) = event::read()?
-        {
-            app.handle_key(key);
+        let next_frame = Instant::now() + Duration::from_millis(frame_ms);
+        loop {
+            let until_frame = next_frame.saturating_duration_since(Instant::now());
+            let wait = if app.scanning.is_some() {
+                until_frame.min(SCAN_RESULT_CHECK)
+            } else {
+                until_frame
+            };
+            if event::poll(wait)? {
+                if let Event::Key(key) = event::read()? {
+                    app.handle_key(key);
+                }
+                break;
+            }
+            if app.poll_scan() || Instant::now() >= next_frame {
+                break;
+            }
         }
     }
 
@@ -1120,6 +1133,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
         .split(area);
 
     draw_header(frame, chunks[0], app);
+    let visible = app.visible_nodes();
 
     let show_sidebar = !app.tree.as_ref().is_some_and(|t| t.single_path_mode)
         && (area.width >= 92 || app.focus == FocusPane::Categories);
@@ -1130,12 +1144,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             .constraints([Constraint::Length(28), Constraint::Min(30)])
             .split(chunks[1]);
         draw_categories(frame, split[0], app);
-        draw_items(frame, split[1], app);
+        draw_items(frame, split[1], app, &visible);
     } else {
-        draw_items(frame, chunks[1], app);
+        draw_items(frame, chunks[1], app, &visible);
     }
 
-    draw_detail_bar(frame, chunks[2], app);
+    draw_detail_bar(frame, chunks[2], app, &visible);
     draw_footer(frame, chunks[3], app);
 
     if app.quit_after_delete && app.deleting.is_some() {
@@ -1457,7 +1471,7 @@ fn draw_categories(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(list, area, &mut app.cat_state);
 }
 
-fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
+fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) {
     let Some(tree) = &app.tree else {
         return;
     };
@@ -1520,7 +1534,6 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let visible = app.visible_nodes();
     let max_size = visible
         .iter()
         .map(|&id| tree.node(id).size)
@@ -1529,6 +1542,12 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
         .max(1);
     let name_width = area.width.saturating_sub(42).clamp(16, 56) as usize;
     let show_full_rel = app.nav_stack.is_empty() && app.current_category() == Category::QuickClean;
+    let window = ListWindow::around(
+        visible.len(),
+        area.height.saturating_sub(2) as usize,
+        app.item_state.selected(),
+        app.item_state.offset(),
+    );
 
     let rows: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
@@ -1536,7 +1555,7 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(t.fg_muted),
         )))]
     } else {
-        visible
+        visible[window.first..window.end]
             .iter()
             .map(|&id| {
                 let n = tree.node(id);
@@ -1617,10 +1636,58 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App) {
                 .bg(t.selection_bg)
                 .add_modifier(Modifier::BOLD),
         );
-    frame.render_stateful_widget(list, area, &mut app.item_state);
+    if visible.is_empty() {
+        frame.render_stateful_widget(list, area, &mut app.item_state);
+        return;
+    }
+    let mut window_state = ListState::default().with_selected(window.selected.map(|row| row - window.first));
+    frame.render_stateful_widget(list, area, &mut window_state);
+    app.item_state.select(window.selected);
+    *app.item_state.offset_mut() = window.first;
 }
 
-fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListWindow {
+    first: usize,
+    end: usize,
+    selected: Option<usize>,
+}
+
+impl ListWindow {
+    fn around(len: usize, height: usize, selected: Option<usize>, offset: usize) -> Self {
+        let Some(last) = len.checked_sub(1) else {
+            return Self {
+                first: 0,
+                end: 0,
+                selected: None,
+            };
+        };
+        let selected = selected.map(|row| row.min(last));
+        let mut first = offset.min(last);
+        if let Some(row) = selected {
+            if row >= first + height {
+                first = (row + 1).saturating_sub(height);
+            }
+            first = first.min(row);
+        }
+        Self {
+            first,
+            end: (first + height).min(len),
+            selected,
+        }
+    }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId]) {
     let Some(tree) = &app.tree else {
         return;
     };
@@ -1634,8 +1701,7 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
         };
         Line::from(Span::styled(format!(" {}", flash.text), style))
     } else if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
-        let visible = app.visible_nodes();
-        if let Some(id) = app.selected_node(&visible) {
+        if let Some(id) = app.selected_node(visible) {
             let n = tree.node(id);
             let short = shorten_home(&n.path, &tree.home_path);
             let mut spans = vec![
@@ -1662,8 +1728,7 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let line2 = if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
-        let visible = app.visible_nodes();
-        if let Some(id) = app.selected_node(&visible) {
+        if let Some(id) = app.selected_node(visible) {
             if let Some(c) = tree.find_culprit(id, is_whole_unit) {
                 Line::from(vec![
                     Span::styled(" └ Culprit: ", Style::default().fg(t.yellow)),
@@ -1927,4 +1992,176 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
         out.push(*c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    #[test]
+    fn list_window_scrolls_like_the_ratatui_list() {
+        let mut next = xorshift(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..2_000 {
+            let len = 1 + (next() % 40) as usize;
+            let height = 1 + (next() % 12) as usize;
+            let selected = (!next().is_multiple_of(4)).then(|| (next() % 50) as usize);
+            let offset = (next() % 50) as usize;
+
+            let mut state = ListState::default().with_selected(selected).with_offset(offset);
+            let mut terminal = Terminal::new(TestBackend::new(10, height as u16)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let items = (0..len).map(|row| ListItem::new(row.to_string()));
+                    frame.render_stateful_widget(List::new(items), frame.area(), &mut state);
+                })
+                .unwrap();
+
+            let window = ListWindow::around(len, height, selected, offset);
+            assert_eq!(
+                (window.first, window.selected),
+                (state.offset(), state.selected()),
+                "len={len} height={height} selected={selected:?} offset={offset}"
+            );
+            assert_eq!(window.end, (window.first + height).min(len));
+        }
+    }
+
+    #[test]
+    fn list_window_of_an_empty_list_selects_nothing() {
+        let window = ListWindow::around(0, 10, Some(3), 7);
+        assert_eq!((window.first, window.end, window.selected), (0, 0, None));
+    }
+
+    #[test]
+    fn search_matches_exactly_what_lowercasing_both_sides_matches() {
+        const ALPHABET: [char; 7] = ['a', 'A', 'b', 'B', 'é', '/', '.'];
+        let mut next = xorshift(0x2545_F491_4F6C_DD1D);
+        let mut word = |max_len: u64| -> String {
+            (0..next() % (max_len + 1))
+                .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize])
+                .collect()
+        };
+        for _ in 0..20_000 {
+            let haystack = word(12);
+            let needle = word(3);
+            assert_eq!(
+                contains_ignore_ascii_case(&haystack, &needle),
+                haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()),
+                "haystack={haystack:?} needle={needle:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn app_showing(dir: &std::path::Path) -> App {
+        let mut app = App::new(TuiOptions {
+            scan: ScanOptions {
+                path: Some(dir.to_path_buf()),
+                include_system: false,
+            },
+            initial_category: None,
+            dry_run: true,
+        });
+        let running = app.scanning.take().expect("scan started");
+        let tree = running.rx.recv().expect("scan result");
+        let (tx, rx) = mpsc::channel();
+        tx.send(tree).expect("hand the scan result back");
+        app.scanning = Some(ActiveScan {
+            progress: running.progress,
+            rx,
+        });
+        assert!(app.poll_scan());
+        assert!(!app.poll_scan());
+        app
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_and_name_sort_ignore_letter_case() {
+        let tmp = crate::testdir::TestDir::new("tui-search");
+        for name in ["Alpha.TXT", "beta.txt", "GAMMA.txt"] {
+            std::fs::write(tmp.path().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("node_modules")).unwrap();
+        std::fs::write(tmp.path().join("node_modules/dep.js"), b"x").unwrap();
+        let mut app = app_showing(tmp.path());
+        let names = |app: &App| -> Vec<String> {
+            let tree = app.tree.as_ref().expect("scanned tree");
+            app.visible_nodes()
+                .iter()
+                .map(|&id| tree.node(id).name.clone())
+                .collect()
+        };
+
+        app.search_query = "ALPHA".to_string();
+        assert_eq!(names(&app), ["Alpha.TXT"]);
+        app.search_query = "TUI-SEARCH".to_string();
+        assert_eq!(names(&app).len(), 4);
+        app.search_query = "REBUILDS".to_string();
+        assert_eq!(names(&app), ["node_modules"]);
+
+        app.search_query.clear();
+        app.sort = SortMode::Name;
+        assert_eq!(names(&app), ["Alpha.TXT", "beta.txt", "GAMMA.txt", "node_modules"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_folder_draws_only_the_rows_around_the_selection() {
+        let tmp = crate::testdir::TestDir::new("tui-window");
+        for i in 0..300 {
+            std::fs::write(tmp.path().join(format!("item_{i:03}")), b"x").unwrap();
+        }
+        let mut app = app_showing(tmp.path());
+        let press = |app: &mut App, code: KeyCode| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('s'));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut rows_drawn = |app: &mut App| -> Vec<String> {
+            terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect()
+        };
+        let shows = |rows: &[String], name: &str| rows.iter().any(|row| row.contains(name));
+
+        let top = rows_drawn(&mut app);
+        assert!(shows(&top, "item_000"));
+        assert!(shows(&top, "item_020"));
+        assert!(!shows(&top, "item_021"));
+
+        for _ in 0..250 {
+            press(&mut app, KeyCode::Down);
+        }
+        let scrolled = rows_drawn(&mut app);
+        assert!(shows(&scrolled, "item_230"));
+        assert!(shows(&scrolled, "item_250"));
+        assert!(!shows(&scrolled, "item_229"));
+        assert!(!shows(&scrolled, "item_251"));
+
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Up);
+        }
+        let nudged = rows_drawn(&mut app);
+        assert!(shows(&nudged, "item_230"));
+        assert!(shows(&nudged, "item_250"));
+        assert_eq!(app.item_state.selected(), Some(245));
+
+        press(&mut app, KeyCode::Home);
+        let home = rows_drawn(&mut app);
+        assert!(shows(&home, "item_000"));
+        assert!(!shows(&home, "item_230"));
+    }
 }

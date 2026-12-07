@@ -31,6 +31,15 @@ impl TempDir {
         Self { path }
     }
 
+    #[cfg(unix)]
+    fn on_build_disk(label: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("scour-test-{}-{}", label, std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir on the build disk");
+        Self { path }
+    }
+
     fn path(&self) -> &Path {
         &self.path
     }
@@ -642,4 +651,229 @@ fn macos_paths_classification_locks_and_tcc_skips() {
     assert!(is_opaque_fast_sum(&home.join("Library/Application Support/Zed"), &xdg));
     assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Claude"), &xdg));
     assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Google"), &xdg));
+}
+
+#[cfg(unix)]
+fn scan_path(path: &Path) -> scour::model::DirTree {
+    scan(
+        &ScanOptions {
+            path: Some(path.to_path_buf()),
+            include_system: false,
+        },
+        Arc::new(ScanProgress::new()),
+    )
+}
+
+#[cfg(unix)]
+fn allocated_bytes(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).expect("stat test file").blocks() * 512
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlink_listed_after_its_first_link_adds_a_file_but_no_bytes_and_keeps_the_mtime() {
+    const FAR_FUTURE_SECS: u64 = 4_000_000_000;
+    let tmp = TempDir::new("hardlink-later");
+    let nested = tmp.path().join("holder/nested");
+    fs::create_dir_all(&nested).unwrap();
+    let original = tmp.path().join("holder/original.bin");
+    fs::write(&original, vec![b'h'; 300_000]).unwrap();
+    fs::hard_link(&original, nested.join("link.bin")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(FAR_FUTURE_SECS))
+        .unwrap();
+
+    let tree = scan_path(tmp.path());
+
+    let named = |name: &str| tree.nodes.iter().find(|n| n.name == name).expect("scanned node");
+    assert_eq!(tree.node(tree.root).size, allocated_bytes(&original));
+    assert_eq!(named("holder").file_count, 2);
+    assert_eq!(named("nested").file_count, 1);
+    assert_eq!(named("nested").size, 0);
+    assert_eq!(named("nested").mtime_secs, FAR_FUTURE_SECS as i64);
+}
+
+#[cfg(unix)]
+#[test]
+fn crowded_directory_keeps_its_installer_and_the_first_of_its_largest_files() {
+    let tmp = TempDir::new("crowded");
+    let crowded = tmp.path().join("a/b/crowded");
+    fs::create_dir_all(&crowded).unwrap();
+    let fillers = |range: std::ops::Range<usize>| {
+        for i in range {
+            fs::write(crowded.join(format!("filler_{i:04}.txt")), b"x").unwrap();
+        }
+    };
+    fillers(0..150);
+    fs::write(crowded.join("twin_one.bin"), vec![b'1'; 1_500_000]).unwrap();
+    fillers(150..300);
+    fs::write(crowded.join("setup.deb"), vec![b'd'; 4096]).unwrap();
+    fillers(300..450);
+    fs::write(crowded.join("twin_two.bin"), vec![b'2'; 1_500_000]).unwrap();
+    fillers(450..600);
+    let listed: Vec<PathBuf> = fs::read_dir(&crowded).unwrap().flatten().map(|e| e.path()).collect();
+    let expected_bytes: u64 = listed.iter().map(|path| allocated_bytes(path)).sum();
+
+    let mut tree = scan_path(tmp.path());
+
+    let crowded_id = tree.nodes.iter().find(|n| n.name == "crowded").expect("crowded dir").id;
+    let node = tree.node(crowded_id);
+    assert_eq!(node.file_count, 603);
+    assert_eq!(node.size, expected_bytes);
+    assert!(node.partial_files);
+    let mut kept: Vec<&str> = node.children.iter().map(|&id| tree.node(id).name.as_str()).collect();
+    kept.sort_unstable();
+    let twins: Vec<&str> = kept.iter().copied().filter(|name| name.starts_with("twin_")).collect();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0], "setup.deb");
+    assert_eq!(twins.len(), 1);
+    #[cfg(target_os = "linux")]
+    {
+        let first_twin = listed
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str())
+            .find(|name| name.starts_with("twin_"))
+            .unwrap();
+        assert_eq!(twins[0], first_twin);
+    }
+
+    expand_summarized_node(&mut tree, crowded_id);
+    assert!(!tree.node(crowded_id).partial_files);
+    assert_eq!(tree.node(crowded_id).children.len(), 603);
+}
+
+#[cfg(unix)]
+#[test]
+fn crowded_summarized_directory_counts_every_file() {
+    let tmp = TempDir::new("crowded-sum");
+    let modules = tmp.path().join("app/node_modules");
+    fs::create_dir_all(modules.join("pkg")).unwrap();
+    let mut expected_bytes = 0;
+    for i in 0..700usize {
+        let file = modules.join(format!("f{i:04}.js"));
+        fs::write(&file, vec![b'j'; 100 + i * 20]).unwrap();
+        expected_bytes += allocated_bytes(&file);
+    }
+    fs::write(modules.join("pkg/index.js"), b"x").unwrap();
+    expected_bytes += allocated_bytes(&modules.join("pkg/index.js"));
+
+    let tree = scan_path(tmp.path());
+
+    let node = tree.nodes.iter().find(|n| n.name == "node_modules").expect("node_modules node");
+    assert!(node.summarized);
+    assert_eq!(node.file_count, 701);
+    assert_eq!(node.size, expected_bytes);
+}
+
+#[cfg(unix)]
+mod generated_trees {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use std::os::unix::fs::MetadataExt;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    fn grow(dir: &Path, rng: &mut Rng, depth: usize, regular_files: &mut Vec<PathBuf>) {
+        let file_count = [0, 1, 7, 140, 300][rng.below(5) as usize];
+        for i in 0..file_count {
+            let path = dir.join(format!("f{i}"));
+            match rng.below(12) {
+                0 if !regular_files.is_empty() => {
+                    let first_link = &regular_files[rng.below(regular_files.len() as u64) as usize];
+                    fs::hard_link(first_link, &path).unwrap();
+                }
+                1 => std::os::unix::fs::symlink("f0", &path).unwrap(),
+                _ => {
+                    fs::write(&path, vec![b'x'; rng.below(9_000) as usize]).unwrap();
+                    regular_files.push(path);
+                }
+            }
+        }
+        if depth == 3 {
+            return;
+        }
+        for i in 0..rng.below(4) {
+            let name = match rng.below(6) {
+                0 => "node_modules".to_string(),
+                1 => ".git".to_string(),
+                _ => format!("d{i}"),
+            };
+            let sub = dir.join(name);
+            if fs::create_dir(&sub).is_ok() {
+                grow(&sub, rng, depth + 1, regular_files);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PlainWalk {
+        files_under: BTreeMap<PathBuf, u64>,
+        bytes: u64,
+        counted_links: HashSet<(u64, u64)>,
+    }
+
+    impl PlainWalk {
+        fn visit(&mut self, dir: &Path, summed: bool, xdg: &XdgDirs) -> u64 {
+            let mut files = 0;
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                let path = entry.path();
+                if meta.is_dir() {
+                    files += self.visit(&path, summed || is_opaque_fast_sum(&path, xdg), xdg);
+                    continue;
+                }
+                files += 1;
+                let counted = if meta.file_type().is_symlink() {
+                    !summed
+                } else {
+                    meta.nlink() <= 1 || self.counted_links.insert((meta.dev(), meta.ino()))
+                };
+                if counted {
+                    self.bytes += meta.blocks() * 512;
+                }
+            }
+            self.files_under.insert(dir.to_path_buf(), files);
+            files
+        }
+    }
+
+    #[test]
+    fn scan_agrees_with_a_plain_recursive_walk() {
+        let xdg = XdgDirs::detect();
+        for seed in 1..=8u64 {
+            let tmp = TempDir::on_build_disk(&format!("generated-{seed}"));
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
+            let mut plain = PlainWalk::default();
+            plain.visit(&root, false, &xdg);
+
+            let tree = scan_path(&root);
+
+            assert_eq!(tree.node(tree.root).size, plain.bytes, "seed {seed}: total bytes");
+            assert_eq!(tree.skipped_entries, 0, "seed {seed}: skipped entries");
+            let dirs: Vec<_> = tree.nodes.iter().filter(|n| n.is_dir).collect();
+            assert!(!dirs.is_empty());
+            for node in dirs {
+                assert_eq!(
+                    Some(&node.file_count),
+                    plain.files_under.get(&node.path),
+                    "seed {seed}: files under {}",
+                    node.path.display()
+                );
+            }
+        }
+    }
 }

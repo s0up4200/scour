@@ -27,14 +27,27 @@ Do not press `Shift+Delete` or `Alt+Shift+D` on files that you want to keep. Tho
 
 ## Performance
 
-On a 10-core Linux machine with a warm cache, `scour` scans 4.4 million files in 4.49 seconds. After the scan finishes, folder navigation, filtering, sorting, and culprit jumps read from memory in under a millisecond. Deleting an item updates parent sizes in memory without a full rescan.
+On an 8-core (16-thread) Linux laptop with an NVMe SSD and a btrfs file system, `scour` scans 1,037,661 files in 0.20 s with a warm cache (metadata already in memory from an earlier read). The interface checks every 5 ms and shows the result as soon as the scan ends. After the scan, `scour` answers everything from memory and draws only the rows that fit on screen. In a folder with 30,000 entries, a redraw takes about 0.5 ms, a key press plus redraw takes about 0.6 ms, and a search takes about 2 ms. Deleting an item updates parent sizes in memory without a full rescan.
 
-A hardlink is a second directory entry that points to the same data on disk. Four design choices keep scans fast:
+| Tool | Median time |
+| --- | --- |
+| `scour` | 0.20 s |
+| `pdu` 0.24.1 | 0.29 s |
+| `diskus` 0.9.0 | 0.32 s |
+| `gdu` 5.39.0 | 0.44 s |
+| `dust` 1.2.8 | 0.60 s |
+| `dua` 3.1.1 | 1.16 s |
+| GNU `du` 9.12 | 2.52 s |
 
-- Parallel traversal spreads directory reads across all CPU cores with `rayon`.
-- Directory reads call `DirEntry::metadata`, which uses `fstatat` on Linux instead of walking full paths from root.
-- Opaque caches like `go-build`, `node-compile-cache`, `node_modules`, `target`, and `pnpm/store` sum sizes in a tight loop. `scour` skips allocating tree nodes for their internal files and expands a folder on demand when you press `Enter`.
-- Hardlink deduplication hashes inodes across 256 shards only when a file has more than one link. Progress counters update once per directory to avoid cross-core contention.
+Each tool scanned the same folder of source checkouts with build output and `node_modules` 15 times in the same session, taking turns, and the table shows the median. Results depend on the machine and the folder, and a cold cache (the first scan after a reboot) is slower for every tool because the operating system reads from disk.
+
+Five design choices keep scans fast:
+
+- Parallel traversal uses `rayon` (a Rust thread pool). It runs one worker per logical CPU on Linux (between 4 and 32 workers) and uses the performance cores on macOS (between 4 and 12 workers). Every folder is a separate task, so idle workers take over folders that wait. When a folder holds 256 or more files that need a size lookup, `scour` hands all but the first 128 to idle workers in batches of 128.
+- Directory reads use platform-specific system calls (direct requests to the operating system). On Linux, `scour` reads directory entries with `getdents64` into a reused 64 KB buffer. It reads each file's size with `statx` relative to the open directory, so the operating system does not walk the full path from root. On btrfs, the size of a directory tells `scour` when it has read every entry, so it skips the final empty read and saves one system call per folder. On macOS, `getattrlistbulk` returns names and sizes for many files in one call.
+- Opaque caches (`go-build`, `node-compile-cache`, `node_modules`, `target`, and `pnpm/store`) sum sizes without allocating tree nodes for their internal files. `scour` expands a folder on demand when you press `Enter`.
+- A hardlink is a second directory entry that points to the same data on disk, and `scour` counts that data once. It records a file only when the file has more than one link, in a table split into 256 shards (independent buckets) so workers rarely wait for each other. On btrfs, ext4, XFS, F2FS, and tmpfs, the directory entry already carries the file's inode number (its internal ID on the file system), so `scour` recognizes files it has already counted and skips the size lookup.
+- Progress counters update in batches. Each worker keeps its own counts and adds them to the shared totals after every 64 folders or 4,096 files, which keeps CPU cores from waiting on each other.
 
 ## Install
 
