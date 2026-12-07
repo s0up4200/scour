@@ -131,12 +131,9 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(io::Error::other("a saved scan needs a file name"));
     };
     fs::create_dir_all(dir)?;
-    remove_stale_temps(dir);
-    let temp = dir.join(format!(
-        "{}.{}{TEMP_SUFFIX}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let temp_prefix = format!("{}.", name.to_string_lossy());
+    remove_stale_temps(dir, &temp_prefix);
+    let temp = dir.join(format!("{temp_prefix}{}{TEMP_SUFFIX}", std::process::id()));
     let written = write_private(&temp, bytes).and_then(|()| fs::rename(&temp, path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
@@ -158,12 +155,15 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn remove_stale_temps(dir: &Path) {
+fn remove_stale_temps(dir: &Path, prefix: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let stale = entry.file_name().to_string_lossy().ends_with(TEMP_SUFFIX)
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let stale = file_name.starts_with(prefix)
+            && file_name.ends_with(TEMP_SUFFIX)
             && entry
                 .metadata()
                 .and_then(|meta| meta.modified())
@@ -864,11 +864,13 @@ mod tests {
             STALE_TEMP_AGE - Duration::from_secs(60),
         );
         let unrelated = aged("old-notes", STALE_TEMP_AGE + Duration::from_secs(60));
+        let unrelated_temp = aged("notes.tmp", STALE_TEMP_AGE + Duration::from_secs(60));
 
         write(&slot(tmp.path(), false), b"scan").unwrap();
 
         assert!(!abandoned.exists());
         assert!(in_progress.exists());
         assert!(unrelated.exists());
+        assert!(unrelated_temp.exists());
     }
 }
