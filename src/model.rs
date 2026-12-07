@@ -185,13 +185,17 @@ impl DirTree {
 
     pub fn find(&self, path: &std::path::Path) -> Option<NodeId> {
         let below_root = path.strip_prefix(&self.scan_path).ok()?;
-        below_root.components().try_fold(self.root, |at, part| {
-            self.nodes[at.0]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| self.nodes[child.0].path.file_name() == Some(part.as_os_str()))
-        })
+        below_root
+            .components()
+            .try_fold(self.root, |at, part| self.child_named(at, part.as_os_str()))
+    }
+
+    pub fn child_named(&self, id: NodeId, name: &std::ffi::OsStr) -> Option<NodeId> {
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| self.nodes[child.0].path.file_name() == Some(name))
     }
 
     pub fn active_children(&self, id: NodeId) -> Vec<NodeId> {

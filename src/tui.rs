@@ -6,7 +6,7 @@ use crate::delete::{
 };
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
-use crate::scanner::{ScanOptions, expand_summarized_node, scan};
+use crate::scanner::{ScanOptions, expand_summarized_node, find_expanding, scan};
 use crate::snapshot::{self, SavedScan};
 use crate::theme::{Theme, ThemeWatcher};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -343,7 +343,7 @@ impl App {
         self.marked = place
             .marked
             .iter()
-            .filter_map(|path| tree.find(path))
+            .filter_map(|path| find_expanding(tree, path))
             .collect();
         let gone = place.marked.len() - self.marked.len();
 
@@ -2447,6 +2447,30 @@ mod tests {
         land_fresh_scan(&mut app, &news, &root);
 
         assert_eq!(paths(&app, app.visible_nodes()), listed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_marks_inside_a_summarized_folder_that_was_left() {
+        let tmp = crate::testdir::TestDir::new("tui-marks-left");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir_all(modules.join("pkg")).unwrap();
+        std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let mut app = app_showing(&root);
+        for key in [KeyCode::Enter, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Left] {
+            press(&mut app, key);
+        }
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("dep.js"), modules.join("pkg")]);
+
+        std::fs::remove_file(modules.join("dep.js")).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
     }
 
     #[cfg(unix)]

@@ -290,6 +290,14 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
     tree.nodes[id.0].children = child_ids;
 }
 
+pub fn find_expanding(tree: &mut DirTree, path: &Path) -> Option<NodeId> {
+    let below_root = path.strip_prefix(&tree.scan_path).ok()?;
+    below_root.components().try_fold(tree.root, |at, part| {
+        expand_summarized_node(tree, at);
+        tree.child_named(at, part.as_os_str())
+    })
+}
+
 fn assemble(sink: NodeSink, xdg: &XdgDirs, now_secs: i64) -> Vec<Node> {
     let first_id = sink.first_id;
     let id_end = sink.next_id.into_inner();
