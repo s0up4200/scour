@@ -293,8 +293,10 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
 pub fn find_expanding(tree: &mut DirTree, path: &Path) -> Option<NodeId> {
     let below_root = path.strip_prefix(&tree.scan_path).ok()?;
     below_root.components().try_fold(tree.root, |at, part| {
-        expand_summarized_node(tree, at);
-        tree.child_named(at, part.as_os_str())
+        tree.child_named(at, part.as_os_str()).or_else(|| {
+            expand_summarized_node(tree, at);
+            tree.child_named(at, part.as_os_str())
+        })
     })
 }
 

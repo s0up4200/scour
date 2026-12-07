@@ -2475,6 +2475,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fresh_scan_finds_a_mark_without_listing_the_omitted_files_of_its_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-marks-partial");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let work = root.join("proj/work");
+        std::fs::create_dir_all(work.join("cache")).unwrap();
+        std::fs::write(work.join("cache/blob"), vec![b'x'; 9_000]).unwrap();
+        for (name, size) in [("a.txt", 2_000), ("b.txt", 1_000), ("c.txt", 500)] {
+            std::fs::write(work.join(name), vec![b'x'; size]).unwrap();
+        }
+        let partial = |app: &App| {
+            let tree = app.tree.as_ref().expect("shown tree");
+            tree.node(tree.find(&work).expect("work folder")).partial_files
+        };
+        let mut app = app_showing(&root);
+        assert!(partial(&app));
+        for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Char('m'), KeyCode::Left, KeyCode::Left] {
+            press(&mut app, key);
+        }
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+        assert!(partial(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fresh_scan_keeps_a_category_view_of_a_folder_scan() {
         let tmp = crate::testdir::TestDir::new("tui-category-view");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
