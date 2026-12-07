@@ -11,6 +11,9 @@ pub struct XdgDirs {
     pub data: PathBuf,
     pub config: PathBuf,
     pub trash_files: PathBuf,
+    pub mac_trash: PathBuf,
+    pub library: PathBuf,
+    pub library_caches: PathBuf,
     pub downloads: PathBuf,
 }
 
@@ -32,7 +35,14 @@ impl XdgDirs {
         let cache = env_abs("XDG_CACHE_HOME", home.join(".cache"));
         let data = env_abs("XDG_DATA_HOME", home.join(".local/share"));
         let config = env_abs("XDG_CONFIG_HOME", home.join(".config"));
-        let trash_files = data.join("Trash/files");
+        let mac_trash = home.join(".Trash");
+        let trash_files = if cfg!(target_os = "macos") {
+            mac_trash.clone()
+        } else {
+            data.join("Trash/files")
+        };
+        let library = home.join("Library");
+        let library_caches = library.join("Caches");
         let downloads = home.join("Downloads");
         Self {
             home,
@@ -40,6 +50,9 @@ impl XdgDirs {
             data,
             config,
             trash_files,
+            mac_trash,
+            library,
+            library_caches,
             downloads,
         }
     }

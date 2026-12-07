@@ -12,17 +12,17 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use rustix::fd::OwnedFd;
 #[cfg(unix)]
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir, fchmod, openat, unlinkat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fchmod, openat, unlinkat};
 #[cfg(target_os = "linux")]
-use rustix::fs::fstatfs;
-#[cfg(unix)]
+use rustix::fs::{RawDir, fstatfs};
+#[cfg(target_os = "linux")]
 use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::CStr;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DEL_DIR_BUF_BYTES: usize = 65_536;
 #[cfg(target_os = "linux")]
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
@@ -168,12 +168,12 @@ fn fast_delete_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 thread_local! {
     static DEL_BUF_POOL: RefCell<Vec<Vec<MaybeUninit<u8>>>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn take_del_buf() -> Vec<MaybeUninit<u8>> {
     DEL_BUF_POOL.with(|pool| {
         pool.borrow_mut()
@@ -182,7 +182,7 @@ fn take_del_buf() -> Vec<MaybeUninit<u8>> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn return_del_buf(buf: Vec<MaybeUninit<u8>>) {
     DEL_BUF_POOL.with(|pool| {
         let mut p = pool.borrow_mut();
@@ -193,15 +193,56 @@ fn return_del_buf(buf: Vec<MaybeUninit<u8>>) {
 }
 
 #[cfg(target_os = "linux")]
+fn for_each_del_entry<F>(dir_fd: &OwnedFd, mut on_entry: F) -> Result<(), String>
+where
+    F: FnMut(&CStr, FileType, u64),
+{
+    let mut buf = take_del_buf();
+    let mut iter = RawDir::new(dir_fd, &mut buf);
+    while let Some(entry_res) = iter.next() {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                drop(iter);
+                return_del_buf(buf);
+                return Err(err.to_string());
+            }
+        };
+        let cname = entry.file_name();
+        let raw = cname.to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        on_entry(cname, entry.file_type(), entry.ino());
+    }
+    drop(iter);
+    return_del_buf(buf);
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn for_each_del_entry<F>(dir_fd: &OwnedFd, mut on_entry: F) -> Result<(), String>
+where
+    F: FnMut(&CStr, FileType, u64),
+{
+    let mut dir = rustix::fs::Dir::read_from(dir_fd).map_err(|e| e.to_string())?;
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let cname = entry.file_name();
+        let raw = cname.to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        on_entry(cname, entry.file_type(), entry.ino());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn is_btrfs_fd(fd: &OwnedFd) -> bool {
     fstatfs(fd)
         .map(|s| s.f_type == BTRFS_SUPER_MAGIC)
         .unwrap_or(false)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_btrfs_fd(_fd: &OwnedFd) -> bool {
-    false
 }
 
 #[cfg(target_os = "linux")]
@@ -520,27 +561,16 @@ fn unlink_dir_fd(dir_fd: OwnedFd, progress: &DeleteProgress) -> Result<(), Strin
     let mut subdirs: Vec<(u64, u32, u32)> = Vec::new();
     let mut unknowns: Vec<(u64, u32, u32)> = Vec::new();
 
-    let mut buf = take_del_buf();
-    let mut iter = RawDir::new(&dir_fd, &mut buf);
-    while let Some(entry_res) = iter.next() {
-        let entry = entry_res.map_err(|e| e.to_string())?;
-        let cname = entry.file_name();
-        let raw = cname.to_bytes();
-        if raw == b"." || raw == b".." {
-            continue;
-        }
+    for_each_del_entry(&dir_fd, |cname, ft, ino| {
         let start = arena.len() as u32;
         arena.extend_from_slice(cname.to_bytes_with_nul());
         let end = arena.len() as u32;
-        let ino = entry.ino();
-        match entry.file_type() {
+        match ft {
             FileType::Directory => subdirs.push((ino, start, end)),
             FileType::Unknown => unknowns.push((ino, start, end)),
             _ => files.push((ino, start, end)),
         }
-    }
-    drop(iter);
-    return_del_buf(buf);
+    })?;
 
     if files.len() > 1 {
         files.sort_unstable_by_key(|x| x.0);

@@ -11,8 +11,9 @@ pub struct Classification {
 const DAY_SECS: i64 = 86_400;
 
 const SYSTEM_TOP_DIRS: &[&str] = &[
-    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/nix", "/opt", "/proc",
-    "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+    "/", "/Applications", "/Library", "/System", "/Users", "/Volumes", "/bin", "/boot", "/dev",
+    "/etc", "/home", "/lib", "/lib64", "/nix", "/opt", "/private", "/proc", "/root", "/run",
+    "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
 ];
 
 const SENSITIVE_HOME_DIRS: &[&str] = &[
@@ -22,11 +23,18 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".age",
     ".aws",
     ".kube",
+    ".cloudflared",
+    ".npmrc",
+    ".docker/config.json",
     ".config",
+    ".config/gh",
+    ".config/op",
+    ".config/superpowers",
     ".local",
     ".local/share",
     ".local/share/keyrings",
     ".local/share/pki",
+    ".local/share/opencode/auth.json",
     ".pki",
     ".cache",
     ".config/chromium",
@@ -35,6 +43,108 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".config/vivaldi",
     ".mozilla",
     ".config/1Password",
+    "Library",
+    "Library/Caches",
+    "Library/Application Support",
+    "Library/Developer",
+    "Library/Logs",
+    "Library/Preferences",
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Calendars",
+    "Library/Contacts",
+    "Library/HomeKit",
+    "Library/Accounts",
+    "Library/IdentityServices",
+    "Library/Mobile Documents",
+    "Library/Containers",
+    "Library/Group Containers",
+    "Library/Daemon Containers",
+    "Library/Biome",
+    "Library/Suggestions",
+    "Library/Photos",
+    "Library/Sharing",
+    "Library/StatusKit",
+    "Library/Weather",
+    "Library/Trial",
+    "Library/IntelligencePlatform",
+    "Library/DuetExpertCenter",
+    "Library/Autosave Information",
+    "Library/PersonalizationPortrait",
+    "Library/Developer/CoreDevice",
+    "Library/Application Support/1Password",
+    "Library/Application Support/Signal",
+    "Library/Application Support/Proton Mail",
+    "Library/Application Support/@trezor",
+    "Library/Application Support/Trezor",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Arc",
+    "Library/Application Support/zen",
+    "Library/Application Support/discord",
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/CallHistoryDB",
+    "Library/Application Support/CallHistoryTransactions",
+    "Library/Application Support/Knowledge",
+    "Library/Application Support/FileProvider",
+    "Library/Application Support/CloudDocs",
+    "Library/Application Support/com.apple.sharedfilelist",
+    "Library/Caches/Safari",
+    "Library/Caches/HomeKit",
+    "Library/Caches/FindMy",
+    "Library/Caches/CloudKit",
+    "Library/Caches/FamilyCircle",
+    "Library/Caches/com.apple.Safari",
+];
+
+const MACOS_TCC_SKIP_DIRS: &[&str] = &[
+    "Library/Containers",
+    "Library/Group Containers",
+    "Library/Daemon Containers",
+    "Library/Safari",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Cookies",
+    "Library/Calendars",
+    "Library/Contacts",
+    "Library/HomeKit",
+    "Library/Accounts",
+    "Library/IdentityServices",
+    "Library/Biome",
+    "Library/Suggestions",
+    "Library/Photos",
+    "Library/Sharing",
+    "Library/StatusKit",
+    "Library/Weather",
+    "Library/Trial",
+    "Library/IntelligencePlatform",
+    "Library/DuetExpertCenter",
+    "Library/Autosave Information",
+    "Library/PersonalizationPortrait",
+    "Library/Developer/CoreDevice",
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/CallHistoryDB",
+    "Library/Application Support/CallHistoryTransactions",
+    "Library/Application Support/Knowledge",
+    "Library/Application Support/FileProvider",
+    "Library/Application Support/CloudDocs",
+    "Library/Application Support/com.apple.sharedfilelist",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/discord",
+    "Library/Caches/Safari",
+    "Library/Caches/HomeKit",
+    "Library/Caches/FindMy",
+    "Library/Caches/CloudKit",
+    "Library/Caches/FamilyCircle",
+    "Library/Caches/com.apple.Safari",
 ];
 
 const AGENT_CONTAINERS: &[&str] = &[
@@ -52,10 +162,12 @@ const AGENT_CONTAINERS: &[&str] = &[
     ".continue",
     ".aider",
     ".windsurf",
+    ".vibetunnel",
 ];
 
 const PROTECTED_AGENT_FILES: &[&str] = &[
     "auth.json",
+    "oauth_creds.json",
     ".credentials.json",
     "credentials.json",
     ".claude.json",
@@ -71,10 +183,15 @@ const PROTECTED_AGENT_FILES: &[&str] = &[
     "agents.md",
     "mcp.json",
     "keybindings.json",
+    "statev2.sqlite",
+    "statev2.sqlite-wal",
+    "statev2.sqlite-shm",
+    "state.sqlite",
 ];
 
 const PROTECTED_AGENT_SUBDIRS: &[&str] = &[
     "skills",
+    "skills-cursor",
     "hooks",
     "themes",
     "plugins",
@@ -135,6 +252,8 @@ const LLM_CACHE_PREFIXES: &[&str] = &[
     "gemini",
     "grok",
     "superwhisper",
+    "t3code",
+    "com.t3",
 ];
 
 const DEV_HOME_DIRS: &[&str] = &[
@@ -180,7 +299,7 @@ pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
     match verdict {
         Verdict::Cache | Verdict::Junk => true,
         Verdict::Llm => {
-            if path.starts_with(&xdg.cache) {
+            if path.starts_with(&xdg.cache) || path.starts_with(&xdg.library_caches) {
                 return true;
             }
             if let Ok(rel) = path.strip_prefix(&xdg.home) {
@@ -191,7 +310,15 @@ pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
                     || s.starts_with(".claude/cache/")
                     || s == ".codex/cache"
                     || s == ".codex/tmp"
+                    || s == ".codex/.tmp"
                     || s.starts_with(".claude.json.tmp")
+                    || s.starts_with("Library/Application Support/Claude/Cache")
+                    || s.starts_with("Library/Application Support/Claude/Code Cache")
+                    || s.starts_with("Library/Application Support/Claude/GPUCache")
+                    || s.starts_with("Library/Application Support/Claude/Dawn")
+                    || s.starts_with("Library/Application Support/Cursor/Cache")
+                    || s.starts_with("Library/Application Support/Cursor/CachedData")
+                    || s.starts_with("Library/Application Support/Cursor/GPUCache")
                 {
                     return true;
                 }
@@ -232,6 +359,18 @@ pub fn is_installer_name(name: &str) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
+pub fn is_tcc_skip_dir(path: &Path, xdg: &XdgDirs) -> bool {
+    let Ok(rel) = path.strip_prefix(&xdg.home) else {
+        return false;
+    };
+    let s = rel.to_string_lossy();
+    MACOS_TCC_SKIP_DIRS.contains(&s.as_ref())
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("photoslibrary"))
+}
+
 pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -253,7 +392,19 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
             return true;
         }
     }
+    if let Ok(rel) = path.strip_prefix(&xdg.library_caches) {
+        let mut comps = rel.components();
+        if comps.next().is_some() && comps.next().is_none() {
+            return true;
+        }
+    }
     if let Ok(rel) = path.strip_prefix(&xdg.trash_files) {
+        let mut comps = rel.components();
+        if comps.next().is_some() && comps.next().is_none() {
+            return true;
+        }
+    }
+    if let Ok(rel) = path.strip_prefix(&xdg.mac_trash) {
         let mut comps = rel.components();
         if comps.next().is_some() && comps.next().is_none() {
             return true;
@@ -308,6 +459,7 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                 | ".cargo/registry/src"
                 | ".cargo/git/checkouts"
                 | ".rustup/toolchains"
+                | ".android/avd"
                 | ".mozilla"
                 | ".config/chromium"
                 | ".config/google-chrome"
@@ -315,7 +467,28 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                 | ".config/vivaldi"
                 | ".ssh"
                 | ".gnupg"
+                | "Library/pnpm/store"
+                | "Library/Android"
+                | "Library/Developer/Xcode/DerivedData"
+                | "Library/Developer/Xcode/Archives"
+                | "Library/Developer/Xcode/iOS DeviceSupport"
+                | "Library/Developer/Xcode/watchOS DeviceSupport"
+                | "Library/Developer/CoreSimulator/Devices"
+                | "Library/Developer/CoreSimulator/Caches"
+                | "Library/Application Support/Claude/vm_bundles"
+                | "Library/Application Support/Claude/Cache"
+                | "Library/Application Support/Claude/Code Cache"
+                | "Library/Application Support/Claude/GPUCache"
+                | "Library/Application Support/Cursor/Cache"
+                | "Library/Application Support/Cursor/CachedData"
+                | "Library/Application Support/Cursor/GPUCache"
         ) {
+            return true;
+        }
+        if let Some(log_rel) = s.strip_prefix("Library/Logs/")
+            && !log_rel.is_empty()
+            && !log_rel.contains('/')
+        {
             return true;
         }
         if let Some(mod_rel) = s.strip_prefix("go/pkg/mod/")
@@ -337,22 +510,70 @@ pub fn is_protected(path: &Path, xdg: &XdgDirs) -> bool {
     if SYSTEM_TOP_DIRS.contains(&path_str.as_ref()) {
         return true;
     }
-    if path == xdg.home || path == xdg.cache || path == xdg.data || path == xdg.config {
+    if path == xdg.home
+        || path == xdg.cache
+        || path == xdg.data
+        || path == xdg.config
+        || path == xdg.library
+        || path == xdg.library_caches
+    {
         return true;
     }
-    if path == xdg.downloads || path == xdg.trash_files || path == xdg.data.join("Trash") {
+    if path == xdg.downloads
+        || path == xdg.trash_files
+        || path == xdg.mac_trash
+        || path == xdg.data.join("Trash")
+    {
         return true;
     }
-    for prefix in ["/usr", "/etc", "/var", "/opt", "/boot", "/nix", "/proc", "/sys", "/dev", "/run", "/root"] {
+    for prefix in [
+        "/usr",
+        "/etc",
+        "/var",
+        "/opt",
+        "/boot",
+        "/nix",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/root",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/private",
+    ] {
         if path == Path::new(prefix) || path.starts_with(prefix) {
             return true;
         }
     }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("photoslibrary"))
+    {
+        return true;
+    }
     if let Ok(rel) = path.strip_prefix(&xdg.home) {
         let rel_str = rel.to_string_lossy();
+        if rel_str == ".claude.json" || rel_str.starts_with(".claude.json.backup") {
+            return true;
+        }
         for &sensitive in SENSITIVE_HOME_DIRS {
             if rel_str == sensitive || rel.starts_with(sensitive) {
-                if sensitive == ".cache" || sensitive == ".local" || sensitive == ".local/share" || sensitive == ".config" {
+                if matches!(
+                    sensitive,
+                    ".cache"
+                        | ".local"
+                        | ".local/share"
+                        | ".config"
+                        | "Library"
+                        | "Library/Caches"
+                        | "Library/Application Support"
+                        | "Library/Developer"
+                        | "Library/Logs"
+                        | "Library/Preferences"
+                ) {
                     if rel_str == sensitive {
                         return true;
                     }
@@ -419,7 +640,11 @@ pub fn is_llm_cache_entry(name: &str) -> bool {
 }
 
 pub fn category_for_top_home_entry(path: &Path, xdg: &XdgDirs) -> Category {
-    if path == xdg.trash_files || path.starts_with(&xdg.trash_files) {
+    if path == xdg.trash_files
+        || path.starts_with(&xdg.trash_files)
+        || path == xdg.mac_trash
+        || path.starts_with(&xdg.mac_trash)
+    {
         return Category::Trash;
     }
     if path == xdg.downloads || path.starts_with(&xdg.downloads) {
@@ -427,6 +652,15 @@ pub fn category_for_top_home_entry(path: &Path, xdg: &XdgDirs) -> Category {
     }
     if path.starts_with(&xdg.cache) {
         if let Ok(rel) = path.strip_prefix(&xdg.cache)
+            && let Some(first) = rel.components().next()
+            && is_llm_cache_entry(&first.as_os_str().to_string_lossy())
+        {
+            return Category::Llm;
+        }
+        return Category::Caches;
+    }
+    if path.starts_with(&xdg.library_caches) {
+        if let Ok(rel) = path.strip_prefix(&xdg.library_caches)
             && let Some(first) = rel.components().next()
             && is_llm_cache_entry(&first.as_os_str().to_string_lossy())
         {
@@ -453,11 +687,34 @@ pub fn category_for_top_home_entry(path: &Path, xdg: &XdgDirs) -> Category {
         if rel_str == ".local/share/pnpm"
             || rel_str == ".local/share/uv"
             || rel_str == ".local/share/vitest"
+            || rel_str == "Library/pnpm"
+            || rel_str.starts_with("Library/pnpm/")
+            || rel_str == "Library/Logs"
+            || rel_str.starts_with("Library/Logs/")
         {
             return Category::Caches;
         }
-        if rel_str == ".local/share/opencode" || rel_str == ".local/share/superwhisper" {
+        if rel_str == "Library/Developer"
+            || rel_str.starts_with("Library/Developer/")
+            || rel_str == "Library/Android"
+            || rel_str.starts_with("Library/Android/")
+            || rel_str == "Library/Application Support/Zed"
+            || rel_str.starts_with("Library/Application Support/Zed/")
+        {
+            return Category::Dev;
+        }
+        if rel_str == ".local/share/opencode"
+            || rel_str == ".local/share/superwhisper"
+            || rel_str == "Library/Application Support/Claude"
+            || rel_str.starts_with("Library/Application Support/Claude/")
+            || rel_str == "Library/Application Support/Cursor"
+            || rel_str.starts_with("Library/Application Support/Cursor/")
+            || rel_str.starts_with("Library/Application Support/t3code")
+        {
             return Category::Llm;
+        }
+        if rel_str == "Library" || rel_str.starts_with("Library/") {
+            return Category::Apps;
         }
     }
     if path.starts_with(&xdg.data) || path.starts_with(&xdg.config) {
@@ -491,10 +748,30 @@ pub fn classify_path(
     if is_protected(path, xdg) {
         let reason = if is_inside_agent_dir(path, &xdg.home) {
             "agent config, credentials or skills · kept safe"
-        } else if path_str.contains(".ssh") || path_str.contains(".gnupg") || path_str.contains("keyrings") {
+        } else if path_str.contains(".ssh")
+            || path_str.contains(".gnupg")
+            || path_str.contains("keyrings")
+            || path_str.contains("Keychains")
+            || path_str.contains("1Password")
+            || path_str.contains("@trezor")
+            || path_str.contains("Trezor")
+            || path_str.contains(".claude.json")
+        {
             "keys & credentials · never deleted"
-        } else if path_str.contains("chromium") || path_str.contains("mozilla") || path_str.contains("google-chrome") {
+        } else if path_str.contains("chromium")
+            || path_str.contains("mozilla")
+            || path_str.contains("google-chrome")
+            || path_str.contains("Google/Chrome")
+            || path_str.contains("Safari")
+            || path_str.contains("Firefox")
+            || path_str.contains("BraveSoftware")
+            || path_str.contains("Microsoft Edge")
+            || path_str.contains("/Arc")
+            || path_str.contains("/zen")
+        {
             "browser profile · kept safe"
+        } else if is_tcc_skip_dir(path, xdg) {
+            "macOS sandbox / TCC-protected data · kept safe"
         } else if is_agent_container_name(name) {
             "agent home · open to clean sessions & scratch inside"
         } else {
@@ -513,7 +790,7 @@ pub fn classify_path(
         };
     }
 
-    if path.starts_with(&xdg.trash_files) {
+    if path.starts_with(&xdg.trash_files) || path.starts_with(&xdg.mac_trash) {
         return Classification {
             verdict: Verdict::Junk,
             reason: "in Trash · permanent delete frees space now".to_string(),
@@ -605,54 +882,108 @@ pub fn classify_path(
 }
 
 fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classification> {
-    if let Ok(rel) = path.strip_prefix(&xdg.cache) {
-        let first = rel.components().next()?.as_os_str().to_string_lossy();
-        let lower = first.to_ascii_lowercase();
-        if lower.starts_with("agent-scratch") || lower.starts_with("agent-") {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "agent scratch & logs · safe to delete".to_string(),
-            });
-        }
-        if lower.starts_with("claude-") {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "Claude CLI cache & temp files · regenerates".to_string(),
-            });
-        }
-        if lower.starts_with("cursor-") {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "Cursor compile cache · regenerates".to_string(),
-            });
-        }
-        if lower == "huggingface" || lower == "transformers" || lower == "torch" || lower == "whisper" || lower == "vllm" || lower == "llama.cpp" || lower == "mlx" || lower == "triton" {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "ML/LLM model weights cache · re-downloads on demand".to_string(),
-            });
-        }
-        if lower == "ms-playwright" || lower == "puppeteer" || lower == "chromium-headless" {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "headless browser cache for agents/tests · re-installs".to_string(),
-            });
-        }
-        if lower == "lm-rig" || lower == "qui-rig" || lower == "qui-mutation" || lower == "papercut" || lower.starts_with("command-guard-test.") {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "agent test rig / temp artifact · safe to delete".to_string(),
-            });
-        }
-        if is_llm_cache_entry(&first) {
-            return Some(Classification {
-                verdict: Verdict::Llm,
-                reason: "agent/build log or LLM cache · safe to delete".to_string(),
-            });
+    for cache_root in [&xdg.cache, &xdg.library_caches] {
+        if let Ok(rel) = path.strip_prefix(cache_root) {
+            let first = rel.components().next()?.as_os_str().to_string_lossy();
+            let lower = first.to_ascii_lowercase();
+            if lower.starts_with("agent-scratch") || lower.starts_with("agent-") {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "agent scratch & logs · safe to delete".to_string(),
+                });
+            }
+            if lower.starts_with("claude-") {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "Claude CLI cache & temp files · regenerates".to_string(),
+                });
+            }
+            if lower.starts_with("cursor-") {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "Cursor compile cache · regenerates".to_string(),
+                });
+            }
+            if lower.starts_with("t3code") || lower.starts_with("com.t3") {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "T3 Code updater/app cache · regenerates".to_string(),
+                });
+            }
+            if lower == "huggingface" || lower == "transformers" || lower == "torch" || lower == "whisper" || lower == "vllm" || lower == "llama.cpp" || lower == "mlx" || lower == "triton" {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "ML/LLM model weights cache · re-downloads on demand".to_string(),
+                });
+            }
+            if lower == "ms-playwright" || lower == "puppeteer" || lower == "chromium-headless" {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "headless browser cache for agents/tests · re-installs".to_string(),
+                });
+            }
+            if lower == "lm-rig" || lower == "qui-rig" || lower == "qui-mutation" || lower == "papercut" || lower.starts_with("command-guard-test.") {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "agent test rig / temp artifact · safe to delete".to_string(),
+                });
+            }
+            if is_llm_cache_entry(&first) {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "agent/build log or LLM cache · safe to delete".to_string(),
+                });
+            }
         }
     }
 
     let rel = path.strip_prefix(&xdg.home).ok()?;
+    let rel_str = rel.to_string_lossy();
+    if let Some(sub) = rel_str.strip_prefix("Library/Application Support/Claude/") {
+        let lower_sub = sub.to_ascii_lowercase();
+        if lower_sub == "vm_bundles" {
+            return Some(Classification {
+                verdict: Verdict::Unused,
+                reason: "Claude Desktop VM bundles · re-downloads on launch".to_string(),
+            });
+        }
+        if matches!(
+            lower_sub.as_str(),
+            "cache" | "code cache" | "gpucache" | "dawngraphitecache" | "dawnwebgpucache" | "logs"
+        ) {
+            return Some(Classification {
+                verdict: Verdict::Llm,
+                reason: "Claude Desktop cache · regenerates automatically".to_string(),
+            });
+        }
+    }
+    if let Some(sub) = rel_str.strip_prefix("Library/Application Support/Cursor/") {
+        let lower_sub = sub.to_ascii_lowercase();
+        if matches!(
+            lower_sub.as_str(),
+            "cache" | "cacheddata" | "code cache" | "gpucache" | "logs"
+        ) {
+            return Some(Classification {
+                verdict: Verdict::Llm,
+                reason: "Cursor editor cache · regenerates automatically".to_string(),
+            });
+        }
+    }
+    if let Some(rest) = rel_str.strip_prefix("Library/Application Support/t3code") {
+        if let Some((_, sub)) = rest.split_once('/') {
+            let lower_sub = sub.to_ascii_lowercase();
+            if matches!(
+                lower_sub.as_str(),
+                "cache" | "code cache" | "gpucache" | "logs"
+            ) {
+                return Some(Classification {
+                    verdict: Verdict::Llm,
+                    reason: "T3 Code app cache · regenerates automatically".to_string(),
+                });
+            }
+        }
+    }
+
     let mut comps = rel.components();
     let first = comps.next()?.as_os_str().to_string_lossy();
     let second = comps.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
@@ -698,9 +1029,15 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
 
     if first == ".codex" {
         let s = second.as_deref()?.to_ascii_lowercase();
+        if s == "worktrees" {
+            return Some(Classification {
+                verdict: Verdict::Unused,
+                reason: "Codex git worktrees · remove finished ones with git worktree remove".to_string(),
+            });
+        }
         if matches!(
             s.as_str(),
-            "archived_sessions" | "sessions" | "cache" | "tmp" | "log" | "shell_snapshots"
+            "archived_sessions" | "sessions" | "cache" | "tmp" | ".tmp" | "log" | "shell_snapshots"
         ) || (s.starts_with("logs_") && s.ends_with(".sqlite"))
             || (s.starts_with("thread_history_") && s.ends_with(".sqlite"))
             || s == "models_cache.json"
@@ -708,6 +1045,16 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
             return Some(Classification {
                 verdict: Verdict::Llm,
                 reason: "Codex sessions, logs or cache · safe to prune".to_string(),
+            });
+        }
+    }
+
+    if first == ".vibetunnel" {
+        let s = second.as_deref()?.to_ascii_lowercase();
+        if s == "log.txt" || s.ends_with(".log") {
+            return Some(Classification {
+                verdict: Verdict::Llm,
+                reason: "VibeTunnel log file · safe to clear".to_string(),
             });
         }
     }
@@ -786,18 +1133,19 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
 }
 
 fn classify_cache(path: &Path, lower: &str, xdg: &XdgDirs) -> Option<Classification> {
-    if path.starts_with(&xdg.cache) {
+    if path.starts_with(&xdg.cache) || path.starts_with(&xdg.library_caches) {
         let reason = match lower {
             "go-build" | "go-mod" => "Go build/module cache · rebuilds automatically",
+            "homebrew" => "Homebrew download cache · safe to clear",
             "uv" | "pip" => "Python package cache · safe to clear",
             "pnpm" | "bun" | ".bun" | "yarn" | "npm" | "node-compile-cache" => "JS runtime/package cache · rebuilds automatically",
             "mesa_shader_cache" | "mesa_shader_cache_db" | "nvidia" => "GPU shader cache · rebuilds on launch",
-            "chromium" | "mozilla" | "google-chrome" | "bravesoftware" | "vivaldi" => "browser cache · safe to clear",
+            "chromium" | "mozilla" | "google-chrome" | "google" | "bravesoftware" | "vivaldi" | "firefox" => "browser cache · safe to clear",
             "golangci-lint" | "staticcheck" | "goimports" | "tree-sitter" | "prek" | "mise" | "starship" => "dev tool cache · rebuilds on demand",
             "zed" | "nvim" => "editor cache · rebuilds on launch",
             "fontconfig" | "gtk-3.0" | "glycin" | "imagemagick" => "desktop/graphics cache · safe to clear",
             _ if lower.ends_with("-target") => "redirected Rust target cache · rebuilds with cargo",
-            _ if lower.ends_with(".log") || lower.ends_with(".bak") || lower.starts_with("tmp.") => "stale log or temp file in ~/.cache",
+            _ if lower.ends_with(".log") || lower.ends_with(".bak") || lower.starts_with("tmp.") => "stale log or temp file in cache",
             _ => "cache · apps rebuild it when needed",
         };
         return Some(Classification {
@@ -808,6 +1156,53 @@ fn classify_cache(path: &Path, lower: &str, xdg: &XdgDirs) -> Option<Classificat
 
     if let Ok(rel) = path.strip_prefix(&xdg.home) {
         let s = rel.to_string_lossy();
+        if s == "Library/Developer/Xcode/DerivedData" {
+            return Some(Classification {
+                verdict: Verdict::Junk,
+                reason: "Xcode DerivedData · rebuilds on next build".to_string(),
+            });
+        }
+        if s == "Library/Developer/Xcode/Archives" {
+            return Some(Classification {
+                verdict: Verdict::Unused,
+                reason: "Xcode archives · inspect before deleting".to_string(),
+            });
+        }
+        if s == "Library/Developer/Xcode/iOS DeviceSupport"
+            || s == "Library/Developer/Xcode/watchOS DeviceSupport"
+            || s == "Library/Developer/CoreSimulator/Caches"
+        {
+            return Some(Classification {
+                verdict: Verdict::Cache,
+                reason: "Xcode / Simulator cache · re-downloads on demand".to_string(),
+            });
+        }
+        if s == "Library/Developer/CoreSimulator/Devices" {
+            return Some(Classification {
+                verdict: Verdict::System,
+                reason: "iOS Simulators · prune with `xcrun simctl delete unavailable`".to_string(),
+            });
+        }
+        if s == "Library/pnpm/store" {
+            return Some(Classification {
+                verdict: Verdict::Cache,
+                reason: "pnpm package store · rebuilds on install".to_string(),
+            });
+        }
+        if s == ".android/avd" || s == "Library/Android" {
+            return Some(Classification {
+                verdict: Verdict::Unused,
+                reason: "Android SDK / emulator AVDs · manage via Android Studio".to_string(),
+            });
+        }
+        if let Some(log_item) = s.strip_prefix("Library/Logs/")
+            && !log_item.is_empty()
+        {
+            return Some(Classification {
+                verdict: Verdict::Cache,
+                reason: "macOS app logs · safe to clear".to_string(),
+            });
+        }
         if s == ".npm/_cacache" || s == ".npm" {
             return Some(Classification {
                 verdict: Verdict::Cache,
@@ -851,6 +1246,27 @@ fn is_rust_target(path: &Path) -> bool {
 }
 
 pub fn system_reason(path: &str) -> Option<&'static str> {
+    if path.starts_with("/opt/homebrew") {
+        return Some("Homebrew cellar & packages · clean with `brew cleanup`");
+    }
+    if path.starts_with("/Library/Developer") {
+        return Some("Xcode & command-line tools · manage via Xcode");
+    }
+    if path.starts_with("/Library/Caches") {
+        return Some("macOS system caches · managed by OS");
+    }
+    if path.starts_with("/Library/Logs") || path.starts_with("/private/var/log") {
+        return Some("macOS system logs");
+    }
+    if path.starts_with("/Library/Updates") {
+        return Some("macOS software updates · managed by OS");
+    }
+    if path.starts_with("/private/var/vm") {
+        return Some("macOS swap & sleep image · managed by OS");
+    }
+    if path.starts_with("/System") {
+        return Some("macOS sealed system volume · read-only");
+    }
     if path.starts_with("/var/cache/pacman") {
         return Some("pacman cache · shrink with `sudo paccache -rk1`");
     }
@@ -887,6 +1303,20 @@ pub fn system_reason(path: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub fn system_hint_targets() -> &'static [&'static str] {
+    &[
+        "/opt/homebrew",
+        "/Library/Developer",
+        "/Library/Caches",
+        "/Library/Logs",
+        "/Library/Updates",
+        "/private/var/vm",
+        "/private/var/log",
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn system_hint_targets() -> &'static [&'static str] {
     &[
         "/var/cache/pacman/pkg",

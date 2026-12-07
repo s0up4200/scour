@@ -1,6 +1,6 @@
 use crate::classify::{
     category_for_top_home_entry, classify_path, is_agent_container_name, is_installer_name,
-    is_opaque_fast_sum, is_protected, system_hint_targets, system_reason,
+    is_opaque_fast_sum, is_protected, is_tcc_skip_dir, system_hint_targets, system_reason,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
@@ -18,21 +18,21 @@ use std::time::UNIX_EPOCH;
 #[cfg(unix)]
 use rustix::fd::OwnedFd;
 #[cfg(unix)]
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir, fstat, openat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat};
 #[cfg(target_os = "linux")]
-use rustix::fs::{StatxFlags, makedev, statx};
+use rustix::fs::{RawDir, StatxFlags, makedev, statx};
 #[cfg(unix)]
 use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::{CStr, OsStr};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
 const HARDLINK_SHARDS: usize = 256;
 const MAX_DEPTH: usize = 64;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DIR_BUF_BYTES: usize = 65_536;
 #[cfg(unix)]
 const INLINE_STAT_LIMIT: usize = 128;
@@ -104,13 +104,17 @@ struct LocalProgress {
     skipped: u64,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 thread_local! {
     static DIR_BUF_POOL: RefCell<Vec<Vec<MaybeUninit<u8>>>> = const { RefCell::new(Vec::new()) };
-    static LOCAL_PROGRESS: RefCell<LocalProgress> = const { RefCell::new(LocalProgress { dirs: 0, files: 0, bytes: 0, skipped: 0 }) };
 }
 
 #[cfg(unix)]
+thread_local! {
+    static LOCAL_PROGRESS: RefCell<LocalProgress> = const { RefCell::new(LocalProgress { dirs: 0, files: 0, bytes: 0, skipped: 0 }) };
+}
+
+#[cfg(target_os = "linux")]
 fn take_dir_buf() -> Vec<MaybeUninit<u8>> {
     DIR_BUF_POOL.with(|pool| {
         pool.borrow_mut()
@@ -119,7 +123,7 @@ fn take_dir_buf() -> Vec<MaybeUninit<u8>> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn return_dir_buf(buf: Vec<MaybeUninit<u8>>) {
     DIR_BUF_POOL.with(|pool| {
         let mut p = pool.borrow_mut();
@@ -127,6 +131,55 @@ fn return_dir_buf(buf: Vec<MaybeUninit<u8>>) {
             p.push(buf);
         }
     });
+}
+
+#[cfg(target_os = "linux")]
+fn for_each_dir_entry<F>(dir_fd: &OwnedFd, mut on_entry: F) -> u64
+where
+    F: FnMut(&CStr, FileType),
+{
+    let mut read_errors = 0u64;
+    let mut buf = take_dir_buf();
+    let mut iter = RawDir::new(dir_fd, &mut buf);
+    while let Some(entry_res) = iter.next() {
+        let Ok(entry) = entry_res else {
+            read_errors += 1;
+            continue;
+        };
+        let cname = entry.file_name();
+        let raw = cname.to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        on_entry(cname, entry.file_type());
+    }
+    drop(iter);
+    return_dir_buf(buf);
+    read_errors
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn for_each_dir_entry<F>(dir_fd: &OwnedFd, mut on_entry: F) -> u64
+where
+    F: FnMut(&CStr, FileType),
+{
+    let Ok(mut dir) = rustix::fs::Dir::read_from(dir_fd) else {
+        return 1;
+    };
+    let mut read_errors = 0u64;
+    while let Some(entry_res) = dir.read() {
+        let Ok(entry) = entry_res else {
+            read_errors += 1;
+            continue;
+        };
+        let cname = entry.file_name();
+        let raw = cname.to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        on_entry(cname, entry.file_type());
+    }
+    read_errors
 }
 
 #[cfg(unix)]
@@ -379,7 +432,7 @@ fn stat_at(dir_fd: &OwnedFd, name: &CStr) -> Result<EntryStat, rustix::io::Errno
     } else {
         st.st_size as u64
     };
-    let mode_type = st.st_mode & 0o170_000;
+    let mode_type = (st.st_mode as u32) & 0o170_000;
     Ok(EntryStat {
         size,
         mtime: st.st_mtime as i64,
@@ -432,7 +485,7 @@ fn stat_path_unix(path: &Path) -> Result<EntryStat, rustix::io::Errno> {
         } else {
             st.st_size as u64
         };
-        let mode_type = st.st_mode & 0o170_000;
+        let mode_type = (st.st_mode as u32) & 0o170_000;
         Ok(EntryStat {
             size,
             mtime: st.st_mtime as i64,
@@ -486,19 +539,8 @@ fn sum_dir_fd(
     let mut spill_arena = Vec::new();
     let mut spill_files: Vec<(u32, u32, bool)> = Vec::new();
 
-    let mut buf = take_dir_buf();
-    let mut iter = RawDir::new(&dir_fd, &mut buf);
-    while let Some(entry_res) = iter.next() {
-        let Ok(entry) = entry_res else {
-            local_skipped += 1;
-            continue;
-        };
-        let cname = entry.file_name();
-        let raw = cname.to_bytes();
-        if raw == b"." || raw == b".." {
-            continue;
-        }
-        match entry.file_type() {
+    local_skipped += for_each_dir_entry(&dir_fd, |cname, ft| {
+        match ft {
             FileType::Symlink => {
                 local_files += 1;
             }
@@ -512,16 +554,16 @@ fn sum_dir_fd(
                     inline_count += 1;
                     let Ok(st) = stat_at(&dir_fd, cname) else {
                         local_skipped += 1;
-                        continue;
+                        return;
                     };
                     if is_unknown && st.is_dir && !st.is_symlink {
                         let range = push_name(&mut sub_arena, cname);
                         subdirs.push(range);
-                        continue;
+                        return;
                     }
                     if st.is_symlink {
                         local_files += 1;
-                        continue;
+                        return;
                     }
                     if st.mtime > newest_mtime {
                         newest_mtime = st.mtime;
@@ -538,9 +580,7 @@ fn sum_dir_fd(
                 }
             }
         }
-    }
-    drop(iter);
-    return_dir_buf(buf);
+    });
 
     if !spill_files.is_empty() {
         if spill_files.len() >= PARALLEL_STAT_CHUNK {
@@ -741,7 +781,10 @@ fn scan_dir_fd(
     let keep_all_files = depth <= 1
         || path == xdg.downloads
         || path == xdg.trash_files
+        || path == xdg.mac_trash
         || path == xdg.cache
+        || path == xdg.library_caches
+        || path == xdg.library.join("Logs")
         || is_agent_container_name(&name);
 
     let mut local_bytes = 0u64;
@@ -758,19 +801,9 @@ fn scan_dir_fd(
     let mut best_large: Option<(u64, String, PathBuf, i64, bool)> = None;
     let mut inline_count = 0usize;
 
-    let mut buf = take_dir_buf();
-    let mut iter = RawDir::new(&dir_fd, &mut buf);
-    while let Some(entry_res) = iter.next() {
-        let Ok(entry) = entry_res else {
-            local_skipped += 1;
-            continue;
-        };
-        let cname = entry.file_name();
+    local_skipped += for_each_dir_entry(&dir_fd, |cname, ft| {
         let raw = cname.to_bytes();
-        if raw == b"." || raw == b".." {
-            continue;
-        }
-        match entry.file_type() {
+        match ft {
             FileType::Directory => {
                 let range = push_name(&mut sub_arena, cname);
                 subdirs.push(range);
@@ -781,12 +814,12 @@ fn scan_dir_fd(
                     inline_count += 1;
                     let Ok(st) = stat_at(&dir_fd, cname) else {
                         local_skipped += 1;
-                        continue;
+                        return;
                     };
                     if is_unknown && st.is_dir && !st.is_symlink {
                         let range = push_name(&mut sub_arena, cname);
                         subdirs.push(range);
-                        continue;
+                        return;
                     }
                     if st.mtime > newest_mtime {
                         newest_mtime = st.mtime;
@@ -850,9 +883,7 @@ fn scan_dir_fd(
                 }
             }
         }
-    }
-    drop(iter);
-    return_dir_buf(buf);
+    });
 
     if !spill_files.is_empty() {
         let extra_subdirs: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -1000,6 +1031,21 @@ fn scan_dir_fd(
         let raw = name_bytes_no_nul(&sub_arena, start, end);
         let child_name = String::from_utf8_lossy(raw).into_owned();
         let child_path = path.join(OsStr::from_bytes(raw));
+        if is_tcc_skip_dir(&child_path, xdg) {
+            record_progress(progress, 0, 0, 0, 1);
+            return Some(TempNode {
+                name: child_name,
+                path: child_path,
+                size: 0,
+                file_count: 0,
+                is_dir: true,
+                is_symlink: false,
+                summarized: true,
+                partial_files: false,
+                mtime_secs: 0,
+                children: Vec::new(),
+            });
+        }
         let Ok(child_fd) = open_dir_at(&dir_fd, cname) else {
             record_progress(progress, 0, 0, 0, 1);
             return Some(empty_node(child_name, child_path, true));
@@ -1048,44 +1094,60 @@ fn scan_dir_fd(
         let raw = name_bytes_no_nul(&sub_arena, start, end);
         let child_name = String::from_utf8_lossy(raw).into_owned();
         let child_path = path.join(OsStr::from_bytes(raw));
-        let opened = open_dir_at(&dir_fd, cstr_slice(&sub_arena, start, end));
-        drop(dir_fd);
-        drop(sub_arena);
-        match opened {
-            Ok(child_fd) => match fstat_dev_mtime(&child_fd) {
-                Ok((cdev, cmtime)) if root_dev == 0 || cdev == root_dev => {
-                    if is_opaque_fast_sum(&child_path, xdg) {
-                        let sum = sum_dir_fd(child_fd, root_dev, depth + 1, hardlinks, progress);
-                        vec![TempNode {
-                            name: child_name,
-                            path: child_path,
-                            size: sum.bytes,
-                            file_count: sum.files,
-                            is_dir: true,
-                            is_symlink: false,
-                            summarized: true,
-                            partial_files: false,
-                            mtime_secs: sum.newest_mtime.max(cmtime),
-                            children: Vec::new(),
-                        }]
-                    } else {
-                        vec![scan_dir_fd(
-                            child_fd,
-                            &child_path,
-                            root_dev,
-                            cmtime,
-                            depth + 1,
-                            xdg,
-                            hardlinks,
-                            progress,
-                        )]
+        if is_tcc_skip_dir(&child_path, xdg) {
+            record_progress(progress, 0, 0, 0, 1);
+            vec![TempNode {
+                name: child_name,
+                path: child_path,
+                size: 0,
+                file_count: 0,
+                is_dir: true,
+                is_symlink: false,
+                summarized: true,
+                partial_files: false,
+                mtime_secs: 0,
+                children: Vec::new(),
+            }]
+        } else {
+            let opened = open_dir_at(&dir_fd, cstr_slice(&sub_arena, start, end));
+            drop(dir_fd);
+            drop(sub_arena);
+            match opened {
+                Ok(child_fd) => match fstat_dev_mtime(&child_fd) {
+                    Ok((cdev, cmtime)) if root_dev == 0 || cdev == root_dev => {
+                        if is_opaque_fast_sum(&child_path, xdg) {
+                            let sum = sum_dir_fd(child_fd, root_dev, depth + 1, hardlinks, progress);
+                            vec![TempNode {
+                                name: child_name,
+                                path: child_path,
+                                size: sum.bytes,
+                                file_count: sum.files,
+                                is_dir: true,
+                                is_symlink: false,
+                                summarized: true,
+                                partial_files: false,
+                                mtime_secs: sum.newest_mtime.max(cmtime),
+                                children: Vec::new(),
+                            }]
+                        } else {
+                            vec![scan_dir_fd(
+                                child_fd,
+                                &child_path,
+                                root_dev,
+                                cmtime,
+                                depth + 1,
+                                xdg,
+                                hardlinks,
+                                progress,
+                            )]
+                        }
                     }
+                    _ => vec![empty_node(child_name, child_path, true)],
+                },
+                Err(_) => {
+                    record_progress(progress, 0, 0, 0, 1);
+                    vec![empty_node(child_name, child_path, true)]
                 }
-                _ => vec![empty_node(child_name, child_path, true)],
-            },
-            Err(_) => {
-                record_progress(progress, 0, 0, 0, 1);
-                vec![empty_node(child_name, child_path, true)]
             }
         }
     } else {
@@ -1154,18 +1216,9 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
             .collect()
     };
 
-    let mut buf = take_dir_buf();
-    let mut iter = RawDir::new(&dir_fd, &mut buf);
-    while let Some(entry_res) = iter.next() {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let cname = entry.file_name();
+    let _ = for_each_dir_entry(&dir_fd, |cname, ft| {
         let raw = cname.to_bytes();
-        if raw == b"." || raw == b".." {
-            continue;
-        }
-        match entry.file_type() {
+        match ft {
             FileType::Directory => {
                 if is_summarized {
                     let range = push_name(&mut sub_arena, cname);
@@ -1175,17 +1228,17 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
             ft => {
                 let child_name = String::from_utf8_lossy(raw).into_owned();
                 if !is_summarized && existing.contains(&child_name) {
-                    continue;
+                    return;
                 }
                 let Ok(st) = stat_at(&dir_fd, cname) else {
-                    continue;
+                    return;
                 };
                 if ft != FileType::RegularFile && ft != FileType::Symlink && st.is_dir && !st.is_symlink {
                     if is_summarized {
                         let range = push_name(&mut sub_arena, cname);
                         subdirs.push(range);
                     }
-                    continue;
+                    return;
                 }
                 let size = if st.is_symlink {
                     st.size
@@ -1210,9 +1263,7 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
                 });
             }
         }
-    }
-    drop(iter);
-    return_dir_buf(buf);
+    });
 
     if is_summarized {
         let dir_children: Vec<TempNode> = io_pool().install(|| {
@@ -1690,6 +1741,30 @@ fn build_category_roots(
             }
             continue;
         }
+        if child.path == xdg.mac_trash {
+            for &trashed in &child.children {
+                push_bucket(&mut buckets, Category::Trash, trashed);
+            }
+            continue;
+        }
+        if child.path == xdg.library {
+            for &lib_child in &child.children {
+                let lc = &nodes[lib_child.0];
+                if lc.path == xdg.library_caches
+                    || lc.path == xdg.library.join("Logs")
+                    || lc.path == xdg.library.join("Application Support")
+                {
+                    for &sub_item in &lc.children {
+                        let cat = category_for_top_home_entry(&nodes[sub_item.0].path, xdg);
+                        push_bucket(&mut buckets, cat, sub_item);
+                    }
+                } else {
+                    let cat = category_for_top_home_entry(&lc.path, xdg);
+                    push_bucket(&mut buckets, cat, lib_child);
+                }
+            }
+            continue;
+        }
         if child.path == xdg.home.join(".local") {
             for &local_child in &child.children {
                 let lc = &nodes[local_child.0];
@@ -1758,8 +1833,23 @@ fn collect_quick_clean_rec(
         || node.path == xdg.data
         || node.path == xdg.config
         || node.path == xdg.trash_files
+        || node.path == xdg.mac_trash
         || node.path == xdg.data.join("Trash")
         || node.path == xdg.home.join(".local")
+        || node.path == xdg.library
+        || node.path == xdg.library_caches
+        || node.path == xdg.library.join("Logs")
+        || node.path == xdg.library.join("Application Support")
+        || node.path == xdg.library.join("Developer")
+        || node.path == xdg.library.join("Developer/Xcode")
+        || node.path == xdg.library.join("Developer/CoreSimulator")
+        || node.path == xdg.library.join("pnpm")
+        || node.path == xdg.library.join("Application Support/Claude")
+        || node.path == xdg.library.join("Application Support/Cursor")
+        || (node.name.starts_with("t3code")
+            && node
+                .parent
+                .is_some_and(|p| nodes[p.0].path == xdg.library.join("Application Support")))
         || is_agent_container_name(&node.name)
         || (node.name == "userdata" && node.parent.is_some_and(|p| nodes[p.0].name == ".t3"))
         || (node.name == "providers" && node.path.to_string_lossy().contains("/.t3/userdata"));

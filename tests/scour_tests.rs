@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ratatui::style::Color;
-use scour::classify::{classify_path, is_bulk_mark_safe, is_protected, is_whole_unit};
+use scour::classify::{classify_path, is_bulk_mark_safe, is_protected, is_tcc_skip_dir, is_whole_unit};
 use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
 use scour::model::{ScanProgress, Verdict};
@@ -448,4 +448,117 @@ fn fast_delete_removes_readonly_dirs_and_parallel_targets() {
     assert!(res.files_removed >= 33);
     assert!(!target_a.exists());
     assert!(!target_b.exists());
+}
+
+#[test]
+fn macos_paths_classification_locks_and_tcc_skips() {
+    let home = PathBuf::from("/Users/alice");
+    let xdg = XdgDirs::from_home(home.clone());
+    let now = 1_700_000_000;
+
+    let llm_cases = [
+        "Library/Caches/claude-cli-nodejs",
+        "Library/Caches/ms-playwright",
+        "Library/Caches/t3code-updater",
+        "Library/Application Support/Claude/Cache",
+        "Library/Application Support/Cursor/CachedData",
+        ".cache/codex-runtimes",
+        ".codex/.tmp",
+        ".claude.json.tmp.1234",
+        ".vibetunnel/log.txt",
+    ];
+    for rel in llm_cases {
+        let p = home.join(rel);
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert_eq!(c.verdict, Verdict::Llm, "expected Llm for {rel}");
+        assert!(c.verdict.is_deletable());
+    }
+
+    let cache_or_junk = [
+        ("Library/Caches/go-build", Verdict::Cache),
+        ("Library/Caches/Homebrew", Verdict::Cache),
+        ("Library/pnpm/store", Verdict::Cache),
+        ("Library/Logs/CreativeCloud", Verdict::Cache),
+        ("Library/Developer/Xcode/DerivedData", Verdict::Junk),
+        (".Trash/old-archive", Verdict::Junk),
+    ];
+    for (rel, expected) in cache_or_junk {
+        let p = home.join(rel);
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert_eq!(c.verdict, expected, "unexpected verdict for {rel}");
+        assert!(is_bulk_mark_safe(&p, c.verdict, &xdg));
+    }
+
+    let vm = classify_path(
+        &home.join("Library/Application Support/Claude/vm_bundles"),
+        true,
+        false,
+        now,
+        now,
+        &xdg,
+    );
+    assert_eq!(vm.verdict, Verdict::Unused);
+    assert!(!is_bulk_mark_safe(
+        &home.join("Library/Application Support/Claude/vm_bundles"),
+        vm.verdict,
+        &xdg
+    ));
+
+    let codex_wt = classify_path(&home.join(".codex/worktrees"), true, false, now, now, &xdg);
+    assert_eq!(codex_wt.verdict, Verdict::Unused);
+    assert!(!codex_wt.verdict.is_reclaimable());
+
+    let sim = classify_path(
+        &home.join("Library/Developer/CoreSimulator/Devices"),
+        true,
+        false,
+        now,
+        now,
+        &xdg,
+    );
+    assert_eq!(sim.verdict, Verdict::System);
+    assert!(!sim.verdict.is_deletable());
+
+    let locked = [
+        "Library",
+        "Library/Caches",
+        "Library/Keychains",
+        "Library/Safari",
+        "Library/Containers",
+        "Library/Group Containers",
+        "Library/Application Support/1Password",
+        "Library/Application Support/Signal",
+        "Library/Application Support/Proton Mail",
+        "Library/Application Support/@trezor",
+        "Library/Application Support/Arc",
+        "Library/Application Support/zen",
+        "Library/Caches/Safari",
+        "Pictures/Photos Library.photoslibrary",
+        ".claude.json",
+        ".claude.json.backup.1234",
+        ".t3/statev2.sqlite",
+        ".gemini/oauth_creds.json",
+        ".grok/auth.json",
+        ".local/share/opencode/auth.json",
+        ".cursor/skills-cursor",
+        ".config/gh",
+        ".config/op",
+        ".npmrc",
+        ".cloudflared",
+        ".docker/config.json",
+    ];
+    for rel in locked {
+        let p = home.join(rel);
+        assert!(is_protected(&p, &xdg), "expected protected for {rel}");
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        assert!(!c.verdict.is_deletable(), "expected non-deletable for {rel}");
+    }
+
+    assert!(is_tcc_skip_dir(&home.join("Library/Containers"), &xdg));
+    assert!(is_tcc_skip_dir(&home.join("Library/Group Containers"), &xdg));
+    assert!(is_tcc_skip_dir(&home.join("Library/Safari"), &xdg));
+    assert!(is_tcc_skip_dir(&home.join("Library/Caches/Safari"), &xdg));
+    assert!(is_tcc_skip_dir(&home.join("Pictures/Photos Library.photoslibrary"), &xdg));
+    assert!(!is_tcc_skip_dir(&home.join("Library/Caches"), &xdg));
+    assert!(!is_tcc_skip_dir(&home.join("Library/Caches/go-build"), &xdg));
 }
