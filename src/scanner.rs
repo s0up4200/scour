@@ -24,7 +24,7 @@ use rustix::fd::OwnedFd;
 #[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat};
 #[cfg(target_os = "linux")]
-use rustix::fs::{RawDir, StatxFlags, makedev, statx};
+use rustix::fs::{RawDir, Statx, StatxFlags, makedev, statx};
 #[cfg(unix)]
 use std::cell::RefCell;
 #[cfg(unix)]
@@ -433,6 +433,15 @@ fn fstat_dev_mtime(fd: &OwnedFd) -> Result<(u64, i64), rustix::io::Errno> {
 }
 
 #[cfg(target_os = "linux")]
+fn statx_allocated_size(st: &Statx) -> u64 {
+    if st.stx_mask & StatxFlags::BLOCKS.bits() != 0 {
+        st.stx_blocks.saturating_mul(512)
+    } else {
+        st.stx_size
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn stat_at(dir_fd: &OwnedFd, name: &CStr) -> Result<EntryStat, rustix::io::Errno> {
     let st = statx(
         dir_fd,
@@ -445,12 +454,7 @@ fn stat_at(dir_fd: &OwnedFd, name: &CStr) -> Result<EntryStat, rustix::io::Errno
             | StatxFlags::BLOCKS
             | StatxFlags::MTIME,
     )?;
-    let blocks_bytes = st.stx_blocks.saturating_mul(512);
-    let size = if blocks_bytes > 0 {
-        blocks_bytes
-    } else {
-        st.stx_size
-    };
+    let size = statx_allocated_size(&st);
     let mode_type = st.stx_mode & 0o170_000;
     Ok(EntryStat {
         size,
@@ -464,14 +468,14 @@ fn stat_at(dir_fd: &OwnedFd, name: &CStr) -> Result<EntryStat, rustix::io::Errno
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+fn stat_allocated_size(st: &rustix::fs::Stat) -> u64 {
+    (st.st_blocks as u64).saturating_mul(512)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn stat_at(dir_fd: &OwnedFd, name: &CStr) -> Result<EntryStat, rustix::io::Errno> {
     let st = rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    let blocks_bytes = (st.st_blocks as u64).saturating_mul(512);
-    let size = if blocks_bytes > 0 {
-        blocks_bytes
-    } else {
-        st.st_size as u64
-    };
+    let size = stat_allocated_size(&st);
     let mode_type = (st.st_mode as u32) & 0o170_000;
     Ok(EntryStat {
         size,
@@ -499,12 +503,7 @@ fn stat_path_unix(path: &Path) -> Result<EntryStat, rustix::io::Errno> {
                 | StatxFlags::BLOCKS
                 | StatxFlags::MTIME,
         )?;
-        let blocks_bytes = st.stx_blocks.saturating_mul(512);
-        let size = if blocks_bytes > 0 {
-            blocks_bytes
-        } else {
-            st.stx_size
-        };
+        let size = statx_allocated_size(&st);
         let mode_type = st.stx_mode & 0o170_000;
         Ok(EntryStat {
             size,
@@ -519,12 +518,7 @@ fn stat_path_unix(path: &Path) -> Result<EntryStat, rustix::io::Errno> {
     #[cfg(not(target_os = "linux"))]
     {
         let st = rustix::fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
-        let blocks_bytes = (st.st_blocks as u64).saturating_mul(512);
-        let size = if blocks_bytes > 0 {
-            blocks_bytes
-        } else {
-            st.st_size as u64
-        };
+        let size = stat_allocated_size(&st);
         let mode_type = (st.st_mode as u32) & 0o170_000;
         Ok(EntryStat {
             size,
@@ -558,12 +552,7 @@ fn push_name(arena: &mut Vec<u8>, cname: &CStr) -> (u32, u32) {
 
 #[cfg(target_os = "macos")]
 fn bulk_entry_size(alloc: Option<i64>, logical: Option<i64>) -> u64 {
-    let a = alloc.unwrap_or(0).max(0) as u64;
-    if a > 0 {
-        a
-    } else {
-        logical.unwrap_or(0).max(0) as u64
-    }
+    alloc.or(logical).unwrap_or(0).max(0) as u64
 }
 
 #[cfg(target_os = "macos")]
