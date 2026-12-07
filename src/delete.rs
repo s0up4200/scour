@@ -147,7 +147,7 @@ fn btrfs_delete_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
+            .num_threads(4)
             .thread_name(|i| format!("scour-del-btrfs-{i}"))
             .build()
             .expect("build btrfs delete pool")
