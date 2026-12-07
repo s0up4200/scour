@@ -4,9 +4,8 @@ use ratatui::style::Color;
 use scour::classify::{classify_path, is_bulk_mark_safe, is_opaque_fast_sum, is_protected, is_tcc_skip_dir, is_whole_unit};
 use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
-use scour::model::{DirTree, NodeId, ScanProgress, Verdict};
+use scour::model::{ScanProgress, Verdict};
 use scour::scanner::{ScanOptions, expand_summarized_node, scan};
-use scour::snapshot;
 use scour::theme::{Theme, parse_hex_color};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -668,7 +667,7 @@ fn time_ago_names_the_largest_whole_unit() {
 }
 
 #[cfg(unix)]
-fn scan_path(path: &Path) -> DirTree {
+fn scan_path(path: &Path) -> scour::model::DirTree {
     scan(
         &ScanOptions {
             path: Some(path.to_path_buf()),
@@ -786,6 +785,8 @@ fn crowded_summarized_directory_counts_every_file() {
 #[cfg(unix)]
 mod generated_trees {
     use super::*;
+    use scour::model::{DirTree, NodeId};
+    use scour::snapshot;
     use std::collections::{BTreeMap, HashSet};
     use std::os::unix::fs::MetadataExt;
 
