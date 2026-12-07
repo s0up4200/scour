@@ -1167,8 +1167,8 @@ fn scan_dir_fd(
                 }
             }
             Err(_) => {
-                return_bulk_buf(buf);
                 if !any_batch {
+                    return_bulk_buf(buf);
                     return scan_dir_fd_posix(
                         dir_fd, path, root_dev, dir_mtime, depth, xdg, hardlinks, progress,
                     );
