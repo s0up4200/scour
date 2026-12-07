@@ -171,6 +171,47 @@ fn scanner_handles_culprits_hardlinks_and_symlink_loops() {
     assert!(culprit.share_pct >= 90);
 }
 
+#[cfg(unix)]
+#[test]
+fn scanner_counts_zero_block_sparse_files_by_allocated_size() {
+    use std::os::unix::fs::MetadataExt;
+
+    const APPARENT: u64 = 1 << 30;
+    const ALLOCATED_CEILING: u64 = 1 << 20;
+    let tmp = TempDir::new("sparse");
+    let nm = tmp.path().join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    let sparse = nm.join("sparse.bin");
+    fs::File::create(&sparse).unwrap().set_len(APPARENT).unwrap();
+    let meta = fs::metadata(&sparse).unwrap();
+    assert_eq!(meta.len(), APPARENT);
+    assert_eq!(meta.blocks(), 0, "filesystem did not create a zero-block sparse file");
+
+    let scan_path = |path: &Path| {
+        scan(
+            &ScanOptions {
+                path: Some(path.to_path_buf()),
+                include_system: false,
+            },
+            Arc::new(ScanProgress::new()),
+        )
+    };
+
+    let file_tree = scan_path(&sparse);
+    let file_size = file_tree.node(file_tree.root).size;
+    assert!(file_size < ALLOCATED_CEILING, "scanning the file itself counted {file_size} bytes");
+
+    let mut tree = scan_path(tmp.path());
+    let root_size = tree.node(tree.root).size;
+    assert!(root_size < ALLOCATED_CEILING, "scanning the directory counted {root_size} bytes");
+
+    let nm_id = tree.nodes.iter().find(|n| n.name == "node_modules").expect("node_modules node").id;
+    assert!(tree.node(nm_id).summarized);
+    expand_summarized_node(&mut tree, nm_id);
+    let expanded = tree.nodes.iter().find(|n| n.name == "sparse.bin").expect("expanded sparse.bin node");
+    assert!(expanded.size < ALLOCATED_CEILING, "expanding node_modules counted {} bytes", expanded.size);
+}
+
 #[test]
 fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
     let tmp = TempDir::new("delete");
