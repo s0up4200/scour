@@ -26,10 +26,12 @@ impl XdgDirs {
     }
 
     pub fn from_home(home: PathBuf) -> Self {
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
         let env_abs = |key: &str, fallback: PathBuf| -> PathBuf {
             env::var_os(key)
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
                 .unwrap_or(fallback)
         };
         let cache = env_abs("XDG_CACHE_HOME", home.join(".cache"));

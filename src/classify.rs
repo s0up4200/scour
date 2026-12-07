@@ -434,7 +434,7 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                         if comps.next().is_none() {
                             return matches!(
                                 second_str.as_ref(),
-                                "caches" | "scratch" | "worktrees" | "logs"
+                                "caches" | "scratch" | "worktrees" | "logs" | "runtime" | "speech"
                             );
                         }
                     } else if comps.next().is_none() {
@@ -447,7 +447,9 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
         if matches!(
             s.as_ref(),
             ".local/share/pnpm/store"
+                | ".local/share/pnpm/global"
                 | ".local/share/uv/cache"
+                | ".local/share/uv/python"
                 | ".local/share/vitest"
                 | ".local/share/mise"
                 | ".local/share/zed"
@@ -466,9 +468,11 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                 | ".config/google-chrome"
                 | ".config/BraveSoftware"
                 | ".config/vivaldi"
+                | ".config/superpowers"
                 | ".ssh"
                 | ".gnupg"
                 | "Library/pnpm/store"
+                | "Library/pnpm/global"
                 | "Library/Android"
                 | "Library/Developer/Xcode/DerivedData"
                 | "Library/Developer/Xcode/Archives"
@@ -485,6 +489,19 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
                 | "Library/Application Support/Cursor/GPUCache"
         ) {
             return true;
+        }
+        if let Some(app_rel) = s.strip_prefix("Library/Application Support/")
+            && !app_rel.is_empty()
+            && !app_rel.contains('/')
+        {
+            let app_lower = app_rel.to_ascii_lowercase();
+            if app_lower != "claude"
+                && app_lower != "cursor"
+                && app_lower != "google"
+                && !app_lower.starts_with("t3code")
+            {
+                return true;
+            }
         }
         if let Some(log_rel) = s.strip_prefix("Library/Logs/")
             && !log_rel.is_empty()

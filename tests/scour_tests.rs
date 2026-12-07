@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ratatui::style::Color;
-use scour::classify::{classify_path, is_bulk_mark_safe, is_protected, is_tcc_skip_dir, is_whole_unit};
+use scour::classify::{classify_path, is_bulk_mark_safe, is_opaque_fast_sum, is_protected, is_tcc_skip_dir, is_whole_unit};
 use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
 use scour::model::{ScanProgress, Verdict};
@@ -591,4 +591,11 @@ fn macos_paths_classification_locks_and_tcc_skips() {
     assert!(is_tcc_skip_dir(&home.join("Pictures/Photos Library.photoslibrary"), &xdg));
     assert!(!is_tcc_skip_dir(&home.join("Library/Caches"), &xdg));
     assert!(!is_tcc_skip_dir(&home.join("Library/Caches/go-build"), &xdg));
+
+    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/global"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join(".local/share/pnpm/global"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join(".t3/runtime"), &xdg));
+    assert!(is_opaque_fast_sum(&home.join("Library/Application Support/Zed"), &xdg));
+    assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Claude"), &xdg));
+    assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Google"), &xdg));
 }
