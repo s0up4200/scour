@@ -38,7 +38,28 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        make_tree_writable(&self.path);
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn make_tree_writable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() && !ft.is_symlink() {
+                make_tree_writable(&p);
+            } else if !ft.is_symlink() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
@@ -553,6 +574,15 @@ fn macos_paths_classification_locks_and_tcc_skips() {
         let c = classify_path(&p, true, false, now, now, &xdg);
         assert!(!c.verdict.is_deletable(), "expected non-deletable for {rel}");
     }
+
+    let cursor_ext = classify_path(&home.join(".cursor/extensions"), true, false, now, now, &xdg);
+    assert_eq!(cursor_ext.verdict, Verdict::Yours);
+    assert!(!cursor_ext.verdict.is_reclaimable());
+
+    assert!(!is_protected(&PathBuf::from("/private/var/folders/ab/cd/T/scour-test"), &xdg));
+    assert!(!is_protected(&PathBuf::from("/private/tmp/scour-test"), &xdg));
+    assert!(is_protected(&PathBuf::from("/private/var/vm"), &xdg));
+    assert!(is_protected(&PathBuf::from("/private/etc/hosts"), &xdg));
 
     assert!(is_tcc_skip_dir(&home.join("Library/Containers"), &xdg));
     assert!(is_tcc_skip_dir(&home.join("Library/Group Containers"), &xdg));

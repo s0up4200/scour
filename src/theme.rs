@@ -1,6 +1,7 @@
 use crate::model::{Category, Verdict};
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

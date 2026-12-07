@@ -12,8 +12,9 @@ const DAY_SECS: i64 = 86_400;
 
 const SYSTEM_TOP_DIRS: &[&str] = &[
     "/", "/Applications", "/Library", "/System", "/Users", "/Volumes", "/bin", "/boot", "/dev",
-    "/etc", "/home", "/lib", "/lib64", "/nix", "/opt", "/private", "/proc", "/root", "/run",
-    "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+    "/etc", "/home", "/lib", "/lib64", "/nix", "/opt", "/private", "/private/tmp", "/private/var",
+    "/private/var/folders", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr",
+    "/var", "/var/folders",
 ];
 
 const SENSITIVE_HOME_DIRS: &[&str] = &[
@@ -529,7 +530,6 @@ pub fn is_protected(path: &Path, xdg: &XdgDirs) -> bool {
     for prefix in [
         "/usr",
         "/etc",
-        "/var",
         "/opt",
         "/boot",
         "/nix",
@@ -541,11 +541,16 @@ pub fn is_protected(path: &Path, xdg: &XdgDirs) -> bool {
         "/System",
         "/Library",
         "/Applications",
-        "/private",
+        "/private/etc",
     ] {
         if path == Path::new(prefix) || path.starts_with(prefix) {
             return true;
         }
+    }
+    if (path.starts_with("/var") && !path.starts_with("/var/folders"))
+        || (path.starts_with("/private/var") && !path.starts_with("/private/var/folders"))
+    {
+        return true;
     }
     if path
         .extension()
@@ -1120,7 +1125,7 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
     if first == ".cursor" || first == ".windsurf" || first == ".hermes" || first == ".pi" {
         if let Some(s) = second.as_deref() {
             let sl = s.to_ascii_lowercase();
-            if matches!(sl.as_str(), "cache" | "cacheddata" | "logs" | "tmp" | "sessions" | "extensions") {
+            if matches!(sl.as_str(), "cache" | "cacheddata" | "logs" | "tmp" | "sessions") {
                 return Some(Classification {
                     verdict: Verdict::Llm,
                     reason: "AI editor/agent cache or logs".to_string(),
