@@ -2,6 +2,9 @@
 
 `scour` is a fast terminal disk analyzer and cleaner written in safe Rust. It finds and removes caches and leftovers from LLM tools and coding agents. The crate uses `#![forbid(unsafe_code)]` and builds to a single 2 MB binary.
 
+<img width="2434" height="1298" alt="image" src="https://github.com/user-attachments/assets/4ea0e245-74d8-49f9-99a3-017c71a8dc33" />
+
+
 ## Features
 
 `scour` scans your home directory or a path that you pass on the command line. It groups items into categories and puts safe LLM leftovers, caches, and build outputs in a top Quick Clean list.
