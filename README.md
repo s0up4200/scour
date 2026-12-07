@@ -15,6 +15,7 @@ The interface supports these actions:
 - Delete the selected item right away with a modifier key.
 - Jump straight to the culprit inside a large folder with `g`. A culprit is the deepest child that holds more than half of the parent size.
 - Filter by category or reclaimable verdict, sort by size, age, or name, and search by name.
+- Browse, search, and mark items from the last saved scan while a new scan runs. When you open `scour` again on the same folder, the interface shows the saved result right away, with its age (for example `last scan 2h ago`) and scan progress (for example `[SCANNING 41%]`) in the header. When the new scan ends, the interface replaces the saved numbers with the fresh ones while keeping your open folder, selected row, and marks in place. Deleting waits until the scan ends.
 - Run with `--plain` for a terminal summary, `--json` for JSON output, or `--dry-run` to simulate deletions without changing files.
 - Follow the active Omarchy theme on Linux. If `scour` runs on Omarchy, it reads `colors.toml` for dark or light themes and reloads colors live when the theme changes. On macOS and other Linux distributions, `scour` keeps its default palette.
 
@@ -43,6 +44,8 @@ On an 8-core (16-thread) Linux laptop with an NVMe SSD and a btrfs file system, 
 | GNU `du` 9.12 | 2.52 s |
 
 Each tool scanned the same folder of source checkouts with build output and `node_modules` 15 times in the same session, taking turns, and the table shows the median. Results depend on the machine and the folder, and a cold cache (the first scan after a reboot) is slower for every tool because the operating system reads from disk.
+
+`scour` saves each finished scan in `~/.cache/scour/` (or `$XDG_CACHE_HOME/scour/` when that environment variable is set) in files that only your own user can read: `home.scan` for the home folder and `path.scan` for the most recent command-line path. When you open `scour` again on the same folder, the interface shows the saved result right away while a new scan starts at launch and takes as long as before. On the same laptop in a real terminal, for a folder with 1 million files, the interface shows the 0.7 MB saved result 17 to 18 ms after launch (median of 11 launches, measured twice), while the scan result arrives after about 0.21 s. For a home folder with 9.2 million files, the interface shows the 2.5 MB saved result after 53 ms (median of 5 launches, range 45 to 59 ms), compared to 8 to 15 s for the scan in those launches. `scour` saves again after each deletion so the next launch starts from what you last saw, while `--plain` and `--json` always scan without reading or writing a saved result. If a saved file is damaged, belongs to another folder, or comes from an incompatible version, `scour` ignores it and shows the scanning screen instead. Deleting `~/.cache/scour/` removes the saved results, and the next launch scans as before.
 
 Five design choices keep scans fast:
 

@@ -41,6 +41,15 @@ pub fn short_age(mtime_secs: i64, now_secs: i64) -> String {
     }
 }
 
+pub fn time_ago(then_secs: i64, now_secs: i64) -> String {
+    match now_secs.saturating_sub(then_secs) {
+        ..60 => "just now".to_string(),
+        seconds @ 60..3_600 => format!("{}m ago", seconds / 60),
+        seconds @ 3_600..86_400 => format!("{}h ago", seconds / 3_600),
+        seconds => format!("{}d ago", seconds / 86_400),
+    }
+}
+
 pub fn duration(d: Duration) -> String {
     let ms = d.as_millis();
     if ms < 1000 {

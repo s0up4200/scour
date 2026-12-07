@@ -4,8 +4,9 @@ use ratatui::style::Color;
 use scour::classify::{classify_path, is_bulk_mark_safe, is_opaque_fast_sum, is_protected, is_tcc_skip_dir, is_whole_unit};
 use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
-use scour::model::{ScanProgress, Verdict};
+use scour::model::{DirTree, NodeId, ScanProgress, Verdict};
 use scour::scanner::{ScanOptions, expand_summarized_node, scan};
+use scour::snapshot;
 use scour::theme::{Theme, parse_hex_color};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -653,8 +654,21 @@ fn macos_paths_classification_locks_and_tcc_skips() {
     assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Google"), &xdg));
 }
 
+#[test]
+fn time_ago_names_the_largest_whole_unit() {
+    let ago = |seconds: i64| scour::format::time_ago(1_000_000 - seconds, 1_000_000);
+    assert_eq!(ago(-5), "just now");
+    assert_eq!(ago(59), "just now");
+    assert_eq!(ago(60), "1m ago");
+    assert_eq!(ago(3_599), "59m ago");
+    assert_eq!(ago(3_600), "1h ago");
+    assert_eq!(ago(86_399), "23h ago");
+    assert_eq!(ago(86_400), "1d ago");
+    assert_eq!(ago(40 * 86_400), "40d ago");
+}
+
 #[cfg(unix)]
-fn scan_path(path: &Path) -> scour::model::DirTree {
+fn scan_path(path: &Path) -> DirTree {
     scan(
         &ScanOptions {
             path: Some(path.to_path_buf()),
@@ -874,6 +888,114 @@ mod generated_trees {
                     node.path.display()
                 );
             }
+        }
+    }
+
+    fn picture(tree: &DirTree) -> String {
+        let path_of = |id: &NodeId| tree.node(*id).path.clone();
+        let live = |id: &&NodeId| !tree.node(**id).deleted;
+        let mut entries: Vec<String> = tree
+            .nodes
+            .iter()
+            .filter(|node| !node.deleted)
+            .map(|node| {
+                let mut children: Vec<PathBuf> = node.children.iter().filter(live).map(path_of).collect();
+                children.sort();
+                format!(
+                    "{:?} {:?} in {:?}: {} bytes, {} files, dir {}, symlink {}, mtime {}, {:?} {:?} {:?}, summarized {}, partial {}, holds {:?}",
+                    node.path,
+                    node.name,
+                    node.parent.as_ref().map(path_of),
+                    node.size,
+                    node.file_count,
+                    node.is_dir,
+                    node.is_symlink,
+                    node.mtime_secs,
+                    node.category,
+                    node.verdict,
+                    node.reason,
+                    node.summarized,
+                    node.partial_files,
+                    children,
+                )
+            })
+            .collect();
+        entries.sort();
+        let roots: Vec<_> = tree
+            .category_roots
+            .iter()
+            .map(|(category, ids)| (category, ids.iter().filter(live).map(path_of).collect::<Vec<_>>()))
+            .collect();
+        let quick_clean: Vec<_> = tree.quick_clean.iter().filter(live).map(path_of).collect();
+        format!(
+            "{entries:#?}\n{roots:?}\n{quick_clean:?}\n{:?}",
+            (
+                &tree.scan_path,
+                &tree.home_path,
+                tree.single_path_mode,
+                tree.include_system,
+                tree.elapsed.as_micros(),
+                tree.skipped_entries,
+                &tree.system_hints,
+            )
+        )
+    }
+
+    #[test]
+    fn saved_scan_loads_back_as_the_tree_that_was_saved() {
+        for seed in 1..=8u64 {
+            let tmp = TempDir::new(&format!("saved-{seed}"));
+            let root = fs::canonicalize(tmp.path()).unwrap().join("scanned");
+            fs::create_dir(&root).unwrap();
+            grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
+            fs::create_dir_all(root.join("app/node_modules")).unwrap();
+            fs::write(root.join("app/node_modules/dep.js"), vec![b'j'; 5_000]).unwrap();
+            let saved_dir = tmp.path().join("saved");
+            let opts = ScanOptions {
+                path: Some(root.clone()),
+                include_system: false,
+            };
+            let reload = |tree: &DirTree| {
+                snapshot::write(&snapshot::slot(&saved_dir, true), &snapshot::encode(tree)).unwrap();
+                let loaded = snapshot::load(&saved_dir, &opts).expect("saved scan loads");
+                assert_eq!(loaded.scanned_at_secs, tree.now_secs);
+                loaded.tree
+            };
+
+            let mut tree = scan(&opts, Arc::new(ScanProgress::new()));
+            assert!(!tree.quick_clean.is_empty(), "seed {seed}");
+            let loaded = reload(&tree);
+            assert_eq!(picture(&loaded), picture(&tree), "seed {seed}: as scanned");
+            assert_eq!(loaded.nodes.len(), tree.nodes.len());
+
+            let folded = tree.nodes.iter().find(|n| n.is_dir && (n.summarized || n.partial_files));
+            if let Some(id) = folded.map(|node| node.id) {
+                expand_summarized_node(&mut tree, id);
+            }
+            let top = tree.node(tree.root).children.clone();
+            let doomed: Vec<NodeId> = top
+                .last()
+                .into_iter()
+                .chain(top.first().and_then(|first| tree.node(*first).children.first()))
+                .copied()
+                .collect();
+            for &id in &doomed {
+                tree.mark_node_deleted(id);
+            }
+
+            let loaded = reload(&tree);
+            assert_eq!(picture(&loaded), picture(&tree), "seed {seed}: after expanding and deleting");
+            assert!(loaded.nodes.len() < tree.nodes.len() || doomed.is_empty(), "seed {seed}");
+            for (index, node) in loaded.nodes.iter().enumerate() {
+                assert_eq!(node.id, NodeId(index));
+                assert_eq!(loaded.find(&node.path), Some(node.id), "seed {seed}: {}", node.path.display());
+                let sizes: Vec<u64> = node.children.iter().map(|&id| loaded.node(id).size).collect();
+                assert!(sizes.is_sorted_by(|a, b| a >= b), "seed {seed}: {}", node.path.display());
+            }
+            for &id in &doomed {
+                assert_eq!(tree.find(&tree.node(id).path), None);
+            }
+            assert_eq!(tree.find(tmp.path()), None);
         }
     }
 }

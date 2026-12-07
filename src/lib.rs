@@ -7,6 +7,7 @@ pub mod format;
 pub mod model;
 pub mod plain;
 pub mod scanner;
+pub mod snapshot;
 #[cfg(all(test, unix))]
 mod testdir;
 pub mod theme;

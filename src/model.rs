@@ -163,6 +163,7 @@ pub struct DirTree {
     pub scan_path: PathBuf,
     pub home_path: PathBuf,
     pub single_path_mode: bool,
+    pub include_system: bool,
     pub nodes: Vec<Node>,
     pub category_roots: Vec<(Category, Vec<NodeId>)>,
     pub quick_clean: Vec<NodeId>,
@@ -180,6 +181,17 @@ impl DirTree {
 
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[id.0]
+    }
+
+    pub fn find(&self, path: &std::path::Path) -> Option<NodeId> {
+        let below_root = path.strip_prefix(&self.scan_path).ok()?;
+        below_root.components().try_fold(self.root, |at, part| {
+            self.nodes[at.0]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| self.nodes[child.0].path.file_name() == Some(part.as_os_str()))
+        })
     }
 
     pub fn active_children(&self, id: NodeId) -> Vec<NodeId> {

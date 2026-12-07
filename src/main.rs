@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
+use scour::disk::XdgDirs;
 use scour::model::{Category, ScanProgress};
 use scour::plain::{self, PlainOptions};
 use scour::scanner::{ScanOptions, scan};
+use scour::snapshot;
 use scour::tui::{self, TuiOptions};
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -86,6 +88,7 @@ fn main() -> ExitCode {
         scan: scan_opts,
         initial_category: focus,
         dry_run: cli.dry_run,
+        saved_scan_dir: Some(snapshot::default_dir(&XdgDirs::detect())),
     };
 
     if let Err(err) = tui::run(tui_opts) {

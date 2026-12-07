@@ -196,12 +196,32 @@ pub struct ScanOptions {
     pub include_system: bool,
 }
 
+pub(crate) struct ScanTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) single_path_mode: bool,
+    pub(crate) include_system: bool,
+}
+
+impl ScanTarget {
+    pub(crate) fn of(opts: &ScanOptions, xdg: &XdgDirs) -> Self {
+        let single_path_mode = opts.path.is_some();
+        let path = opts.path.clone().unwrap_or_else(|| xdg.home.clone());
+        Self {
+            path: fs::canonicalize(&path).unwrap_or(path),
+            single_path_mode,
+            include_system: !single_path_mode && opts.include_system,
+        }
+    }
+}
+
 pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
     let xdg = XdgDirs::detect();
     let now_secs = now_epoch_secs();
-    let single_path_mode = opts.path.is_some();
-    let scan_path = opts.path.clone().unwrap_or_else(|| xdg.home.clone());
-    let scan_path = fs::canonicalize(&scan_path).unwrap_or(scan_path);
+    let ScanTarget {
+        path: scan_path,
+        single_path_mode,
+        include_system,
+    } = ScanTarget::of(opts, &xdg);
     let disk = query_disk_stats(&scan_path);
 
     let sink = NodeSink::starting_at(0);
@@ -212,7 +232,7 @@ pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
         &sink,
         root_id.0,
         &progress,
-        !single_path_mode && opts.include_system,
+        include_system,
     );
     let nodes = assemble(sink, &xdg, now_secs);
 
@@ -224,6 +244,7 @@ pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
         scan_path,
         home_path: xdg.home,
         single_path_mode,
+        include_system,
         nodes,
         category_roots,
         quick_clean,

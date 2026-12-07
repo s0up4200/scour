@@ -7,6 +7,7 @@ use crate::delete::{
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
 use crate::scanner::{ScanOptions, expand_summarized_node, scan};
+use crate::snapshot::{self, SavedScan};
 use crate::theme::{Theme, ThemeWatcher};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -19,9 +20,10 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub struct TuiOptions {
     pub scan: ScanOptions,
     pub initial_category: Option<Category>,
     pub dry_run: bool,
+    pub saved_scan_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +115,20 @@ struct FlashMessage {
     until: Instant,
 }
 
+enum ScanNews {
+    Saved(Option<SavedScan>),
+    Fresh(DirTree),
+}
+
 struct ActiveScan {
     progress: Arc<ScanProgress>,
-    rx: Receiver<DirTree>,
+    rx: Receiver<ScanNews>,
+}
+
+struct Place {
+    folders: Vec<PathBuf>,
+    selected: Option<PathBuf>,
+    marked: Vec<PathBuf>,
 }
 
 struct ActiveDelete {
@@ -136,6 +150,10 @@ struct App {
     theme: Theme,
     theme_watcher: ThemeWatcher,
     tree: Option<DirTree>,
+    saved_at_secs: Option<i64>,
+    awaiting_saved_scan: bool,
+    unsaved: bool,
+    saving: Option<JoinHandle<()>>,
     scanning: Option<ActiveScan>,
     deleting: Option<ActiveDelete>,
     delete_queue: VecDeque<QueuedDelete>,
@@ -175,6 +193,10 @@ impl App {
             theme,
             theme_watcher,
             tree: None,
+            saved_at_secs: None,
+            awaiting_saved_scan: false,
+            unsaved: false,
+            saving: None,
             scanning: None,
             deleting: None,
             delete_queue: VecDeque::new(),
@@ -195,65 +217,203 @@ impl App {
             tick: 0,
             should_quit: false,
         };
-        app.start_scan();
+        app.start_scan(true);
         app
     }
 
-    fn start_scan(&mut self) {
+    fn start_scan(&mut self, show_saved: bool) {
         if let Some(prev) = &self.scanning {
             prev.progress.cancel();
         }
         let progress = Arc::new(ScanProgress::new());
-        let progress_bg = Arc::clone(&progress);
-        let scan_opts = self.opts.scan.clone();
         let (tx, rx) = mpsc::channel();
+        let saved_scan_dir = self.opts.saved_scan_dir.clone().filter(|_| show_saved);
+        self.awaiting_saved_scan = saved_scan_dir.is_some();
+        if let Some(dir) = saved_scan_dir {
+            let (tx, scan_opts) = (tx.clone(), self.opts.scan.clone());
+            thread::spawn(move || {
+                let _ = tx.send(ScanNews::Saved(snapshot::load(&dir, &scan_opts)));
+            });
+        }
+        let (progress_bg, scan_opts) = (Arc::clone(&progress), self.opts.scan.clone());
         thread::spawn(move || {
-            let tree = scan(&scan_opts, progress_bg);
-            let _ = tx.send(tree);
+            let _ = tx.send(ScanNews::Fresh(scan(&scan_opts, progress_bg)));
         });
         self.scanning = Some(ActiveScan { progress, rx });
     }
 
     fn poll_scan(&mut self) -> bool {
-        let finished = if let Some(active) = &self.scanning {
-            active.rx.try_recv().ok()
-        } else {
-            None
-        };
-        let landed = finished.is_some();
-        if let Some(tree) = finished {
-            let single = tree.single_path_mode;
-            let root = tree.root;
-            let elapsed = tree.elapsed;
-            let count = tree.node(root).file_count;
-            self.tree = Some(tree);
-            self.scanning = None;
-            self.marked.clear();
-            self.nav_stack.clear();
-            if single {
-                self.nav_stack.push(root);
-                self.focus = FocusPane::Items;
-            } else if self.opts.initial_category.is_none()
-                && self
-                    .tree
-                    .as_ref()
-                    .is_some_and(|t| t.category_items(Category::QuickClean).is_empty())
-            {
-                self.selected_cat_idx = 1;
-                self.cat_state.select(Some(1));
+        let news = self
+            .scanning
+            .as_ref()
+            .and_then(|active| active.rx.try_recv().ok());
+        match news {
+            None => return false,
+            Some(ScanNews::Saved(saved)) => {
+                self.awaiting_saved_scan = false;
+                if let Some(saved) = saved {
+                    self.saved_at_secs = Some(saved.scanned_at_secs);
+                    self.show(saved.tree);
+                }
             }
-            self.item_state.select(Some(0));
-            self.set_flash(
-                format!(
-                    "Scanned {} files in {}",
-                    format::count(count),
-                    format::duration(elapsed)
-                ),
-                false,
-                Duration::from_secs(4),
-            );
+            Some(ScanNews::Fresh(tree)) => {
+                let count = tree.node(tree.root).file_count;
+                let elapsed = tree.elapsed;
+                self.scanning = None;
+                self.awaiting_saved_scan = false;
+                self.saved_at_secs = None;
+                self.unsaved = true;
+                let gone = match self.show(tree) {
+                    0 => String::new(),
+                    marks => format!(" · {marks} marked item(s) no longer exist"),
+                };
+                self.set_flash(
+                    format!(
+                        "Scanned {} files in {}{gone}",
+                        format::count(count),
+                        format::duration(elapsed)
+                    ),
+                    false,
+                    Duration::from_secs(4),
+                );
+            }
         }
-        landed
+        true
+    }
+
+    fn show(&mut self, tree: DirTree) -> usize {
+        let place = self.place();
+        self.tree = Some(tree);
+        match place {
+            Some(place) => self.return_to(place),
+            None => {
+                self.open_first_view();
+                0
+            }
+        }
+    }
+
+    fn open_first_view(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        self.marked.clear();
+        self.nav_stack.clear();
+        if tree.single_path_mode {
+            self.nav_stack.push(tree.root);
+            self.focus = FocusPane::Items;
+        } else if self.opts.initial_category.is_none()
+            && tree.category_items(Category::QuickClean).is_empty()
+        {
+            self.selected_cat_idx = 1;
+            self.cat_state.select(Some(1));
+        }
+        self.item_state.select(Some(0));
+    }
+
+    fn place(&self) -> Option<Place> {
+        let tree = self.tree.as_ref()?;
+        let path = |id: &NodeId| tree.node(*id).path.clone();
+        let visible = self.visible_nodes();
+        Some(Place {
+            folders: self.nav_stack.iter().map(path).collect(),
+            selected: self.selected_node(&visible).as_ref().map(path),
+            marked: self.marked.iter().map(path).collect(),
+        })
+    }
+
+    fn return_to(&mut self, place: Place) -> usize {
+        if matches!(self.overlay, Overlay::ConfirmBatch { .. }) {
+            self.overlay = Overlay::None;
+        }
+        self.nav_stack.clear();
+        self.marked.clear();
+        let Some(tree) = self.tree.as_mut() else {
+            return 0;
+        };
+        for folder in &place.folders {
+            if let Some(id) = tree.find(folder).filter(|&id| tree.node(id).is_dir) {
+                expand_summarized_node(tree, id);
+                self.nav_stack.push(id);
+            }
+        }
+        if tree.single_path_mode && self.nav_stack.is_empty() {
+            self.nav_stack.push(tree.root);
+        }
+        self.marked = place
+            .marked
+            .iter()
+            .filter_map(|path| tree.find(path))
+            .collect();
+        let gone = place.marked.len() - self.marked.len();
+
+        let visible = self.visible_nodes();
+        let selected = self.tree.as_ref().zip(place.selected).and_then(|(tree, path)| {
+            visible.iter().position(|&id| tree.node(id).path == path)
+        });
+        if selected.is_some() {
+            self.item_state.select(selected);
+        } else if !self.nav_stack.is_empty() || self.current_category() != Category::System {
+            self.clamp_item_selection(visible.len());
+        }
+        gone
+    }
+
+    fn scan_percent(&self) -> Option<u64> {
+        let scanned = self.scanning.as_ref()?.progress.snapshot().files;
+        let tree = self.tree.as_ref()?;
+        let expected = Some(tree.node(tree.root).file_count).filter(|&files| files > 0)?;
+        Some((scanned.saturating_mul(100) / expected).min(99))
+    }
+
+    fn deletes_wait_for_scan(&mut self) -> bool {
+        if self.scanning.is_none() {
+            return false;
+        }
+        let progress = self
+            .scan_percent()
+            .map(|percent| format!(" ({percent}%)"))
+            .unwrap_or_default();
+        self.set_flash(
+            format!("Still scanning{progress} — deleting unlocks when the scan ends"),
+            true,
+            Duration::from_secs(3),
+        );
+        true
+    }
+
+    fn holds_first_frame(&self) -> bool {
+        self.awaiting_saved_scan
+            && self.tree.is_none()
+            && self
+                .scanning
+                .as_ref()
+                .is_some_and(|active| active.progress.started_at.elapsed() < SAVED_SCAN_GRACE)
+    }
+
+    fn save_shown_scan(&mut self) {
+        let writing = self.saving.as_ref().is_some_and(|saving| !saving.is_finished());
+        if !self.unsaved || writing {
+            return;
+        }
+        self.unsaved = false;
+        let (Some(dir), Some(tree)) = (&self.opts.saved_scan_dir, &self.tree) else {
+            return;
+        };
+        let file = snapshot::slot(dir, tree.single_path_mode);
+        let bytes = snapshot::encode(tree);
+        self.saving = Some(thread::spawn(move || {
+            let _ = snapshot::write(&file, &bytes);
+        }));
+    }
+
+    fn finish_saving(&mut self) {
+        for _ in 0..2 {
+            if let Some(saving) = self.saving.take() {
+                let _ = saving.join();
+            }
+            self.save_shown_scan();
+        }
     }
 
     fn poll_delete(&mut self) {
@@ -290,6 +450,7 @@ impl App {
             }
             let single_name = active.and_then(|a| a.single_name);
             self.apply_delete_feedback(&summary, single_name.as_deref());
+            self.unsaved |= summary.deleted_count > 0 && !summary.dry_run;
 
             if summary.cancelled {
                 self.delete_queue.clear();
@@ -328,6 +489,9 @@ impl App {
     }
 
     fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
+        if self.deletes_wait_for_scan() {
+            return;
+        }
         let filtered: Vec<NodeId> = {
             let Some(tree) = &self.tree else {
                 return;
@@ -639,7 +803,7 @@ impl App {
                         Duration::from_secs(3),
                     );
                 } else {
-                    self.start_scan();
+                    self.start_scan(false);
                     self.set_flash("Rescanning...".to_string(), false, Duration::from_secs(2));
                 }
             }
@@ -916,6 +1080,9 @@ impl App {
     }
 
     fn open_batch_confirm(&mut self) {
+        if self.deletes_wait_for_scan() {
+            return;
+        }
         let Some(tree) = &self.tree else {
             return;
         };
@@ -1065,12 +1232,13 @@ impl Drop for TerminalGuard {
 }
 
 const SCAN_RESULT_CHECK: Duration = Duration::from_millis(5);
+const SAVED_SCAN_GRACE: Duration = Duration::from_millis(100);
 
 pub fn run(opts: TuiOptions) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let _guard = TerminalGuard;
+    let guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1085,7 +1253,10 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
             app.theme = updated;
         }
         app.tick = app.tick.wrapping_add(1);
-        terminal.draw(|frame| draw_ui(frame, &mut app))?;
+        if !app.holds_first_frame() {
+            terminal.draw(|frame| draw_ui(frame, &mut app))?;
+        }
+        app.save_shown_scan();
 
         let frame_ms = if app.scanning.is_some() || app.deleting.is_some() {
             50
@@ -1112,6 +1283,9 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
         }
     }
 
+    drop(terminal);
+    drop(guard);
+    app.finish_saving();
     Ok(())
 }
 
@@ -1301,17 +1475,23 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" scour ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
         Span::styled(
             format!(
-                " {} · {} files in {}",
+                " {} · {} files {}",
                 shorten_home(&tree.scan_path, &tree.home_path),
                 format::count(tree.node(tree.root).file_count),
-                format::duration(tree.elapsed),
+                match app.saved_at_secs {
+                    Some(at) => format!("· last scan {}", format::time_ago(at, tree.now_secs)),
+                    None => format!("in {}", format::duration(tree.elapsed)),
+                },
             ),
             Style::default().fg(t.fg),
         ),
     ];
     if app.scanning.is_some() {
         top_spans.push(Span::styled(
-            "  [RESCANNING...]",
+            match app.scan_percent() {
+                Some(percent) => format!("  [SCANNING {percent}%]"),
+                None => "  [SCANNING...]".to_string(),
+            },
             Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
         ));
     }
@@ -2064,26 +2244,294 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn app_showing(dir: &std::path::Path) -> App {
+    fn scan_now(dir: &std::path::Path) -> DirTree {
+        scan(
+            &ScanOptions {
+                path: Some(dir.to_path_buf()),
+                include_system: false,
+            },
+            Arc::new(ScanProgress::new()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn expect_news(app: &mut App) -> mpsc::Sender<ScanNews> {
+        if let Some(running) = &app.scanning {
+            running.progress.cancel();
+        }
+        let (tx, rx) = mpsc::channel();
+        app.scanning = Some(ActiveScan {
+            progress: Arc::new(ScanProgress::new()),
+            rx,
+        });
+        tx
+    }
+
+    #[cfg(unix)]
+    fn app_awaiting_news(
+        dir: &std::path::Path,
+        saved_scan_dir: Option<PathBuf>,
+        dry_run: bool,
+    ) -> (App, mpsc::Sender<ScanNews>) {
         let mut app = App::new(TuiOptions {
             scan: ScanOptions {
                 path: Some(dir.to_path_buf()),
                 include_system: false,
             },
             initial_category: None,
-            dry_run: true,
+            dry_run,
+            saved_scan_dir,
         });
-        let running = app.scanning.take().expect("scan started");
-        let tree = running.rx.recv().expect("scan result");
-        let (tx, rx) = mpsc::channel();
-        tx.send(tree).expect("hand the scan result back");
-        app.scanning = Some(ActiveScan {
-            progress: running.progress,
-            rx,
-        });
+        let news = expect_news(&mut app);
+        (app, news)
+    }
+
+    #[cfg(unix)]
+    fn land_fresh_scan(app: &mut App, news: &mpsc::Sender<ScanNews>, dir: &std::path::Path) {
+        news.send(ScanNews::Fresh(scan_now(dir))).unwrap();
         assert!(app.poll_scan());
         assert!(!app.poll_scan());
+    }
+
+    #[cfg(unix)]
+    fn app_showing(dir: &std::path::Path) -> App {
+        let (mut app, news) = app_awaiting_news(dir, None, true);
+        land_fresh_scan(&mut app, &news, dir);
         app
+    }
+
+    #[cfg(unix)]
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[cfg(unix)]
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(400, 30)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn paths(app: &App, ids: impl IntoIterator<Item = NodeId>) -> Vec<PathBuf> {
+        let tree = app.tree.as_ref().expect("shown tree");
+        let mut paths: Vec<PathBuf> = ids.into_iter().map(|id| tree.node(id).path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    #[cfg(unix)]
+    fn flash_text(app: &App) -> &str {
+        app.active_flash().map_or("", |flash| flash.text.as_str())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_scan_is_shown_while_the_scan_runs_and_deleting_waits_for_it() {
+        let tmp = crate::testdir::TestDir::new("tui-saved");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(root.join("notes.txt"), b"n").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, None, true);
+
+        let tree = scan_now(&root);
+        let scanned_at_secs = tree.now_secs - 2 * 3_600;
+        let saved = SavedScan { tree, scanned_at_secs };
+        news.send(ScanNews::Saved(Some(saved))).unwrap();
+        assert!(app.poll_scan());
+        assert!(app.scanning.is_some());
+        let files_scanned = |app: &App, files: u64| {
+            let running = app.scanning.as_ref().expect("scan still running");
+            running.progress.files.store(files, std::sync::atomic::Ordering::Relaxed);
+        };
+        files_scanned(&app, 1);
+        let shown = screen(&mut app);
+        assert!(shown.contains("2 files · last scan 2h ago  [SCANNING 50%]"), "{shown}");
+        assert!(shown.contains("node_modules"));
+        files_scanned(&app, 7);
+        assert!(screen(&mut app).contains("[SCANNING 99%]"));
+
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deleting.is_none());
+        assert_eq!(flash_text(&app), "Still scanning (99%) — deleting unlocks when the scan ends");
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        app.flash = None;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(flash_text(&app), "Still scanning (99%) — deleting unlocks when the scan ends");
+
+        land_fresh_scan(&mut app, &news, &root);
+        assert!(app.scanning.is_none());
+        let shown = screen(&mut app);
+        assert!(!shown.contains("last scan") && !shown.contains("SCANNING"), "{shown}");
+        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Overlay::ConfirmBatch { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_the_open_folder_the_selection_and_the_marks() {
+        let tmp = crate::testdir::TestDir::new("tui-place");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let src = root.join("proj/src");
+        std::fs::create_dir_all(&src).unwrap();
+        for (name, size) in [("a.txt", 30_000), ("b.txt", 20_000), ("c.txt", 10_000), ("d.txt", 5_000)] {
+            std::fs::write(src.join(name), vec![b'x'; size]).unwrap();
+        }
+        std::fs::write(root.join("other.txt"), b"o").unwrap();
+        let mut app = app_showing(&root);
+        let selected = |app: &App| {
+            let visible = app.visible_nodes();
+            paths(app, app.selected_node(&visible))
+        };
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        for key in [KeyCode::Down, KeyCode::Down, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Up, KeyCode::Up] {
+            press(&mut app, key);
+        }
+        assert_eq!(selected(&app), [src.join("b.txt")]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt"), src.join("d.txt")]);
+
+        std::fs::write(src.join("b.txt"), vec![b'x'; 60_000]).unwrap();
+        std::fs::remove_file(src.join("d.txt")).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        let open_folders: Vec<PathBuf> = {
+            let tree = app.tree.as_ref().unwrap();
+            app.nav_stack.iter().map(|&id| tree.node(id).path.clone()).collect()
+        };
+        assert_eq!(open_folders, [root.clone(), root.join("proj"), src.clone()]);
+        assert_eq!(app.item_state.selected(), Some(0));
+        assert_eq!(selected(&app), [src.join("b.txt")]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt")]);
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+
+        std::fs::remove_dir_all(&src).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.clone(), root.join("proj")]);
+        assert!(app.marked.is_empty());
+        assert_eq!(app.item_state.selected(), None);
+
+        std::fs::remove_dir(root.join("proj")).unwrap();
+        std::fs::write(root.join("proj"), b"now a file").unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_reopens_a_summarized_folder_that_was_open() {
+        let tmp = crate::testdir::TestDir::new("tui-reopen");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), b"d").unwrap();
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Enter);
+        let listed = paths(&app, app.visible_nodes());
+        assert_eq!(listed, [root.join("node_modules/dep.js"), root.join("node_modules/pkg")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.visible_nodes()), listed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shown_scan_is_saved_after_a_fresh_scan_and_after_a_delete() {
+        let tmp = crate::testdir::TestDir::new("tui-save");
+        let scanned = tmp.path().join("scanned");
+        std::fs::create_dir(&scanned).unwrap();
+        std::fs::write(scanned.join("big.bin"), vec![b'b'; 9_000]).unwrap();
+        std::fs::write(scanned.join("small.txt"), b"s").unwrap();
+        let saved_dir = tmp.path().join("saved");
+        let saved_names = |app: &App| -> Option<Vec<String>> {
+            let saved = snapshot::load(&saved_dir, &app.opts.scan)?;
+            let mut names: Vec<String> = saved.tree.nodes.iter().skip(1).map(|node| node.name.clone()).collect();
+            names.sort();
+            Some(names)
+        };
+        let finish_delete = |app: &mut App| {
+            let active = app.deleting.as_mut().expect("delete started");
+            let outcome = active.rx.recv().expect("delete outcome");
+            let (tx, rx) = mpsc::channel();
+            tx.send(outcome).unwrap();
+            active.rx = rx;
+            app.poll_delete();
+        };
+
+        let (mut app, news) = app_awaiting_news(&scanned, Some(saved_dir.clone()), false);
+        let saved = SavedScan {
+            tree: scan_now(&scanned),
+            scanned_at_secs: 1,
+        };
+        news.send(ScanNews::Saved(Some(saved))).unwrap();
+        assert!(app.poll_scan());
+        app.finish_saving();
+        assert_eq!(saved_names(&app), None);
+
+        land_fresh_scan(&mut app, &news, &scanned);
+        app.finish_saving();
+        assert_eq!(saved_names(&app).unwrap(), ["big.bin", "small.txt"]);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT));
+        finish_delete(&mut app);
+        assert!(!scanned.join("big.bin").exists());
+        app.finish_saving();
+        assert_eq!(saved_names(&app).unwrap(), ["small.txt"]);
+
+        let (mut rehearsal, news) = app_awaiting_news(&scanned, Some(saved_dir.clone()), true);
+        land_fresh_scan(&mut rehearsal, &news, &scanned);
+        rehearsal.finish_saving();
+        rehearsal.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT));
+        finish_delete(&mut rehearsal);
+        assert!(rehearsal.tree.as_ref().unwrap().nodes.iter().any(|node| node.deleted));
+        rehearsal.finish_saving();
+        assert_eq!(saved_names(&rehearsal).unwrap(), ["small.txt"]);
+        assert!(scanned.join("small.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_frame_waits_for_the_saved_scan_only_within_the_grace_period() {
+        let tmp = crate::testdir::TestDir::new("tui-first-frame");
+        let scan_started = |app: &mut App, started_at: Instant| {
+            let running = app.scanning.as_mut().expect("scan running");
+            running.progress = Arc::new(ScanProgress {
+                started_at,
+                ..ScanProgress::new()
+            });
+        };
+        let just_now = Instant::now() + Duration::from_secs(3_600);
+        let long_ago = Instant::now().checked_sub(SAVED_SCAN_GRACE).unwrap();
+
+        let (mut app, news) = app_awaiting_news(tmp.path(), Some(tmp.path().join("saved")), true);
+        scan_started(&mut app, just_now);
+        assert!(app.holds_first_frame());
+        scan_started(&mut app, long_ago);
+        assert!(!app.holds_first_frame());
+        scan_started(&mut app, just_now);
+        news.send(ScanNews::Saved(None)).unwrap();
+        assert!(app.poll_scan());
+        assert!(!app.holds_first_frame());
+        assert!(app.tree.is_none());
+
+        let (mut without_saved_scans, _news) = app_awaiting_news(tmp.path(), None, true);
+        scan_started(&mut without_saved_scans, just_now);
+        assert!(!without_saved_scans.holds_first_frame());
     }
 
     #[cfg(unix)]
@@ -2124,7 +2572,6 @@ mod tests {
             std::fs::write(tmp.path().join(format!("item_{i:03}")), b"x").unwrap();
         }
         let mut app = app_showing(tmp.path());
-        let press = |app: &mut App, code: KeyCode| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         press(&mut app, KeyCode::Char('s'));
         press(&mut app, KeyCode::Char('s'));
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
