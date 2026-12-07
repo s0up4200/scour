@@ -337,7 +337,7 @@ impl App {
                 self.nav_stack.push(id);
             }
         }
-        if tree.single_path_mode && self.nav_stack.is_empty() {
+        if tree.single_path_mode && self.nav_stack.is_empty() && !place.folders.is_empty() {
             self.nav_stack.push(tree.root);
         }
         self.marked = place
@@ -2471,6 +2471,50 @@ mod tests {
 
         assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
         assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_a_category_view_of_a_folder_scan() {
+        let tmp = crate::testdir::TestDir::new("tui-category-view");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for (project, size) in [("big", 9_000), ("small", 4_000)] {
+            std::fs::create_dir_all(root.join(project).join("node_modules")).unwrap();
+            std::fs::write(root.join(project).join("node_modules/dep.js"), vec![b'x'; size]).unwrap();
+        }
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Down);
+        let selected = |app: &App| {
+            let visible = app.visible_nodes();
+            paths(app, app.selected_node(&visible))
+        };
+        assert_eq!(paths(&app, app.visible_nodes()), [root.join("big/node_modules"), root.join("small/node_modules")]);
+        assert_eq!(selected(&app), [root.join("small/node_modules")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert!(app.nav_stack.is_empty());
+        assert_eq!(app.current_category(), Category::QuickClean);
+        assert_eq!(selected(&app), [root.join("small/node_modules")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_lists_a_scanned_folder_that_became_a_file() {
+        let tmp = crate::testdir::TestDir::new("tui-root-file");
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("scanned");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), b"n").unwrap();
+        let mut app = app_showing(&root);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"now a file").unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root]);
     }
 
     #[cfg(unix)]
