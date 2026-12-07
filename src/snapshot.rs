@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAGIC: &[u8; 8] = b"scourscn";
@@ -331,12 +331,14 @@ struct SavedEntry<'a> {
 }
 
 fn is_entry_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name != b"."
-        && name != b".."
-        && !name
-            .iter()
-            .any(|&byte| std::path::is_separator(char::from(byte)))
+    let Some(name) = os_str(name) else {
+        return false;
+    };
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
 }
 
 fn verdict_code(verdict: Verdict) -> u8 {
@@ -872,5 +874,18 @@ mod tests {
         assert!(in_progress.exists());
         assert!(unrelated.exists());
         assert!(unrelated_temp.exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::is_entry_name;
+
+    #[test]
+    fn entry_names_with_a_drive_prefix_are_refused() {
+        assert!(is_entry_name(b"zz"));
+        assert!(!is_entry_name(b"C:zz"));
+        assert!(!is_entry_name(b"C:"));
+        assert!(!is_entry_name(b"z\\z"));
     }
 }
