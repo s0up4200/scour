@@ -1,7 +1,9 @@
 use crate::classify::is_opaque_fast_sum;
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
-use crate::scanner::{MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, io_pool, path_display_name};
+use crate::scanner::{
+    MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, expand_pool, io_pool, path_display_name,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -182,7 +184,7 @@ pub(crate) fn expand(
         sink,
         progress: &progress,
     };
-    io_pool().install(|| {
+    expand_pool().install(|| {
         rayon::scope(|scope| {
             for entry in entries.flatten() {
                 let Ok(entry_type) = entry.file_type() else {

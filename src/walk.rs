@@ -4,7 +4,9 @@ use crate::classify::{
 };
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
-use crate::scanner::{MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, io_pool, path_display_name};
+use crate::scanner::{
+    MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, expand_pool, io_pool, path_display_name,
+};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat};
 use std::cell::RefCell;
@@ -1299,7 +1301,7 @@ pub(crate) fn expand(
         path: path.to_path_buf(),
     });
     let volume = &volume;
-    io_pool().install(|| {
+    expand_pool().install(|| {
         rayon::scope(|scope| {
             for (offset, &sub) in subs.iter().enumerate() {
                 let parent = Arc::clone(&parent);

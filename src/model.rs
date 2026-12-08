@@ -182,6 +182,84 @@ impl DirTree {
         &mut self.nodes[id.0]
     }
 
+    pub fn find(&self, path: &std::path::Path) -> Option<NodeId> {
+        let below_root = path.strip_prefix(&self.scan_path).ok()?;
+        below_root
+            .components()
+            .try_fold(self.root, |at, part| self.child_named(at, part.as_os_str()))
+    }
+
+    pub fn find_listing(
+        &mut self,
+        path: &std::path::Path,
+        list: impl Fn(&mut DirTree, NodeId),
+    ) -> Option<NodeId> {
+        let below_root = path.strip_prefix(&self.scan_path).ok()?;
+        below_root.components().try_fold(self.root, |at, part| {
+            self.child_named(at, part.as_os_str()).or_else(|| {
+                list(self, at);
+                self.child_named(at, part.as_os_str())
+            })
+        })
+    }
+
+    pub fn adopt_listing(&mut self, id: NodeId, listed: &DirTree) {
+        let folder = &self.nodes[id.0];
+        if !folder.summarized && !folder.partial_files {
+            return;
+        }
+        let Some(source) = listed
+            .find(&folder.path)
+            .map(|id| &listed.nodes[id.0])
+            .filter(|source| !source.summarized && !source.partial_files)
+        else {
+            return;
+        };
+        let known: std::collections::HashSet<&str> = folder
+            .children
+            .iter()
+            .map(|child| self.nodes[child.0].name.as_str())
+            .collect();
+        let missing: Vec<NodeId> = source
+            .children
+            .iter()
+            .copied()
+            .filter(|child| !known.contains(listed.nodes[child.0].name.as_str()))
+            .collect();
+        let mut children = std::mem::take(&mut self.nodes[id.0].children);
+        for child in missing {
+            children.push(self.graft(id, listed, child));
+        }
+        children.sort_by(|a, b| self.nodes[b.0].size.cmp(&self.nodes[a.0].size));
+        let folder = &mut self.nodes[id.0];
+        folder.children = children;
+        folder.summarized = false;
+        folder.partial_files = false;
+    }
+
+    fn graft(&mut self, parent: NodeId, listed: &DirTree, source: NodeId) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        let mut node = listed.nodes[source.0].clone();
+        let children = std::mem::take(&mut node.children);
+        node.id = id;
+        node.parent = Some(parent);
+        self.nodes.push(node);
+        let children = children
+            .into_iter()
+            .map(|child| self.graft(id, listed, child))
+            .collect();
+        self.nodes[id.0].children = children;
+        id
+    }
+
+    pub fn child_named(&self, id: NodeId, name: &std::ffi::OsStr) -> Option<NodeId> {
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| self.nodes[child.0].path.file_name() == Some(name))
+    }
+
     pub fn active_children(&self, id: NodeId) -> Vec<NodeId> {
         self.nodes[id.0]
             .children
