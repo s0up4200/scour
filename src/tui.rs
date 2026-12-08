@@ -13,7 +13,7 @@ use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -1205,6 +1205,9 @@ impl Drop for TerminalGuard {
 
 const SCAN_RESULT_CHECK: Duration = Duration::from_millis(5);
 const PARTIAL_TREE_INTERVAL: Duration = Duration::from_millis(300);
+const SIDEBAR_WIDTH: u16 = 28;
+const WIDEST_ITEMS_PANE: u16 = 98;
+const NARROWEST_DETAILS_PANE: u16 = 40;
 
 pub fn run(opts: TuiOptions) -> io::Result<()> {
     enable_raw_mode()?;
@@ -1278,10 +1281,26 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     let show_sidebar = !app.tree.as_ref().is_some_and(|t| t.single_path_mode)
         && (area.width >= 92 || app.focus == FocusPane::Categories);
 
-    if show_sidebar {
+    let sidebar_width = if show_sidebar { SIDEBAR_WIDTH } else { 0 };
+    let details_width = chunks[1]
+        .width
+        .saturating_sub(sidebar_width + WIDEST_ITEMS_PANE);
+    if details_width >= NARROWEST_DETAILS_PANE {
+        let [sidebar, items, details] = Layout::horizontal([
+            Constraint::Length(sidebar_width),
+            Constraint::Length(WIDEST_ITEMS_PANE),
+            Constraint::Length(details_width),
+        ])
+        .areas(chunks[1]);
+        if show_sidebar {
+            draw_categories(frame, sidebar, app);
+        }
+        draw_items(frame, items, app, &visible);
+        draw_details(frame, details, app, &visible);
+    } else if show_sidebar {
         let split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(28), Constraint::Min(30)])
+            .constraints([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(30)])
             .split(chunks[1]);
         draw_categories(frame, split[0], app);
         draw_items(frame, split[1], app, &visible);
@@ -1716,19 +1735,8 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) 
                 };
 
                 let size_str = format!("{:>9}", format::bytes(n.size));
-                let size_color = if n.size >= 1024 * 1024 * 1024 {
-                    t.bright_red
-                } else if n.size >= 100 * 1024 * 1024 {
-                    t.yellow
-                } else {
-                    t.fg
-                };
-
-                let bar_cols = 8usize;
-                let filled = ((n.size as f64 / max_size as f64) * bar_cols as f64)
-                    .round()
-                    .clamp(0.0, bar_cols as f64) as usize;
-                let bar = format!("{}{}", "▪".repeat(filled), "·".repeat(bar_cols - filled));
+                let size_color = size_color(t, n.size);
+                let bar = size_bar(n.size, max_size);
 
                 let raw_name = if show_full_rel {
                     shorten_home(&n.path, &tree.home_path)
@@ -1793,6 +1801,24 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) 
     *app.item_state.offset_mut() = window.first;
 }
 
+fn size_color(t: &Theme, size: u64) -> Color {
+    if size >= 1024 * 1024 * 1024 {
+        t.bright_red
+    } else if size >= 100 * 1024 * 1024 {
+        t.yellow
+    } else {
+        t.fg
+    }
+}
+
+fn size_bar(size: u64, largest: u64) -> String {
+    let bar_cols = 8usize;
+    let filled = ((size as f64 / largest as f64) * bar_cols as f64)
+        .round()
+        .clamp(0.0, bar_cols as f64) as usize;
+    format!("{}{}", "▪".repeat(filled), "·".repeat(bar_cols - filled))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ListWindow {
     first: usize,
@@ -1823,6 +1849,115 @@ impl ListWindow {
             selected,
         }
     }
+}
+
+fn draw_details(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId]) {
+    let Some(tree) = &app.tree else {
+        return;
+    };
+    let t = &app.theme;
+    let block = Block::default()
+        .title(" Details ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border_inactive));
+    let Some(id) = app.selected_node(visible) else {
+        frame.render_widget(block, area);
+        return;
+    };
+    let node = tree.node(id);
+    let muted = Style::default().fg(t.fg_muted);
+    let width = area.width.saturating_sub(4) as usize;
+    let fact = |label: &str, value: Span<'static>| {
+        Line::from(vec![Span::styled(format!(" {label:<8}"), muted), value])
+    };
+    let path = shorten_home(&node.path, &tree.home_path);
+    let age = match format::short_age(node.mtime_secs, tree.now_secs) {
+        age if age == "today" => age,
+        age => format!("{age} ago"),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" {}", truncate_middle(&path, width)),
+            Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        fact("Size", Span::styled(format::bytes(node.size), Style::default().fg(t.fg))),
+        fact("Files", Span::styled(format::count(node.file_count), Style::default().fg(t.fg))),
+        fact("Changed", Span::styled(age, Style::default().fg(t.fg))),
+    ];
+    if !node.reason.is_empty() {
+        lines.push(fact("Why", Span::styled(node.reason.clone(), t.verdict_style(node.verdict))));
+    }
+    if let Some(culprit) = tree.find_culprit(id, is_whole_unit) {
+        lines.push(fact(
+            "Culprit",
+            Span::styled(
+                format!("{}  {} ({}%)", culprit.relative, format::bytes(culprit.size), culprit.share_pct),
+                Style::default().fg(t.yellow),
+            ),
+        ));
+    }
+    if node.is_dir {
+        lines.push(Line::from(""));
+        let room = (area.height as usize).saturating_sub(lines.len() + 3);
+        let inside: Vec<&crate::model::Node> = node
+            .children
+            .iter()
+            .map(|&child| tree.node(child))
+            .filter(|child| !app.is_in_flight(tree, child.id))
+            .take(room)
+            .collect();
+        let folded = node.summarized || node.partial_files;
+        if let Some(largest) = inside.first().map(|child| child.size.max(1)) {
+            let heading = if folded {
+                " Inside · Enter lists all files"
+            } else {
+                " Largest inside"
+            };
+            lines.push(Line::from(Span::styled(heading, muted)));
+            let room_for_columns = width >= 49;
+            let name_width = if room_for_columns {
+                (width - 33).min(56)
+            } else {
+                width.saturating_sub(20)
+            };
+            lines.extend(inside.iter().map(|child| {
+                let slash = if child.is_dir { "/" } else { "" };
+                let name = truncate_middle(&format!("{}{slash}", child.name), name_width);
+                let age = format::short_age(child.mtime_secs, tree.now_secs);
+                let mut row = vec![
+                    Span::styled(
+                        format!(" {:>9} ", format::bytes(child.size)),
+                        Style::default().fg(size_color(t, child.size)),
+                    ),
+                    Span::styled(
+                        size_bar(child.size, largest),
+                        Style::default().fg(t.verdict_color(child.verdict)),
+                    ),
+                    Span::styled(
+                        format!(" {name:<name_width$} "),
+                        Style::default().fg(if child.is_dir { t.fg } else { t.fg_file }),
+                    ),
+                ];
+                if room_for_columns {
+                    row.push(Span::styled(
+                        format!("{:<6} ", child.verdict.tag()),
+                        t.verdict_style(child.verdict),
+                    ));
+                    row.push(Span::styled(format!("{age:>5}"), muted));
+                }
+                Line::from(row)
+            }));
+        } else {
+            let state = if folded {
+                " Enter lists what is inside"
+            } else {
+                " Nothing inside"
+            };
+            lines.push(Line::from(Span::styled(state, muted)));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -2272,7 +2407,12 @@ mod tests {
 
     #[cfg(unix)]
     fn screen(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(400, 30)).unwrap();
+        screen_of_width(app, 400)
+    }
+
+    #[cfg(unix)]
+    fn screen_of_width(app: &mut App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
         terminal.draw(|frame| draw_ui(frame, app)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
@@ -2504,6 +2644,102 @@ mod tests {
         assert_eq!(flash_text(&app), "Already scanning — rescan when this scan ends");
         land_fresh_scan(&mut app, &news, &root);
         assert_eq!(paths(&app, app.marked.iter().copied()), [late]);
+    }
+
+    #[cfg(unix)]
+    fn project_folder(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("proj/src/deep")).unwrap();
+        std::fs::write(root.join("proj/src/deep/lib.rs"), vec![b'l'; 4_000]).unwrap();
+        std::fs::write(root.join("proj/src/main.rs"), vec![b'm'; 9_000]).unwrap();
+        std::fs::write(root.join("proj/notes.txt"), vec![b'n'; 2_000]).unwrap();
+        std::fs::write(root.join("small.txt"), b"s").unwrap();
+        let three_days_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400 + 3_600);
+        let small = std::fs::File::options().write(true).open(root.join("small.txt")).unwrap();
+        small.set_modified(three_days_ago).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wide_terminal_describes_the_selected_row_beside_the_list() {
+        let tmp = crate::testdir::TestDir::new("tui-details");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        project_folder(&root);
+        let mut app = app_showing(&root);
+        let narrow = screen_of_width(&mut app, 137);
+        assert!(!narrow.contains("Details") && !narrow.contains("notes.txt"), "{narrow}");
+
+        std::fs::remove_file(root.join("proj/notes.txt")).unwrap();
+        let wide = screen_of_width(&mut app, 138);
+
+        assert!(wide.contains(" Details "), "{wide}");
+        assert!(wide.contains(" Files   3") && wide.contains(" Culprit src/"), "{wide}");
+        assert!(wide.contains(" Changed today  "), "{wide}");
+        let inside = wide.split_once(" Largest inside").expect("listed folder").1;
+        assert!(inside.find("src/") < inside.find("notes.txt"), "{wide}");
+        let age_shown = |screen: &str| {
+            let inside = screen.split_once(" Largest inside").expect("listed folder").1;
+            inside.lines().find(|line| line.contains("src/")).is_some_and(|row| row.contains("today"))
+        };
+        assert!(!age_shown(&wide), "{wide}");
+        assert!(age_shown(&screen_of_width(&mut app, 151)));
+
+        let notes = app.tree.as_ref().and_then(|tree| tree.find(&root.join("proj/notes.txt")));
+        app.in_flight_delete.insert(notes.expect("listed file"));
+        assert!(!screen_of_width(&mut app, 138).contains("notes.txt"));
+
+        press(&mut app, KeyCode::Down);
+        let wide = screen_of_width(&mut app, 138);
+        assert!(wide.contains(" Files   1") && !wide.contains("nside"), "{wide}");
+        assert!(wide.contains(" Changed 3d ago"), "{wide}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn details_give_the_reason_for_the_verdict() {
+        let tmp = crate::testdir::TestDir::new("tui-details-why");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), vec![b'x'; 9_000]).unwrap();
+        let mut app = app_showing(&root);
+        let tree = app.tree.as_ref().expect("shown tree");
+        let modules = tree.find(&root.join("node_modules")).expect("scanned folder");
+        let reason = tree.node(modules).reason.clone();
+        assert!(!reason.is_empty());
+
+        let shown = screen_of_width(&mut app, 300);
+
+        assert!(shown.contains(&format!(" Why     {reason}")), "{shown}");
+        let path = format!("││ {} ", root.join("node_modules").display());
+        assert!(shown.contains(&path), "{shown}");
+        assert!(shown.contains(" Enter lists what is inside"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn details_say_when_a_folder_is_not_fully_listed_yet() {
+        let tmp = crate::testdir::TestDir::new("tui-details-folded");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        project_folder(&root);
+        std::fs::create_dir(root.join("proj/empty")).unwrap();
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Enter);
+        let shown = screen_of_width(&mut app, 138);
+        assert!(shown.contains(" Inside · Enter lists all files"), "{shown}");
+        assert!(shown.contains("deep/") && !shown.contains("main.rs"), "{shown}");
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        let shown = screen_of_width(&mut app, 138);
+        assert!(shown.contains(" Enter lists what is inside") && !shown.contains("lib.rs"), "{shown}");
+
+        press(&mut app, KeyCode::Left);
+        let shown = screen_of_width(&mut app, 138);
+        assert!(shown.contains(" Largest inside") && shown.contains("main.rs"), "{shown}");
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let shown = screen_of_width(&mut app, 138);
+        assert!(shown.contains(" Nothing inside"), "{shown}");
     }
 
     #[cfg(unix)]

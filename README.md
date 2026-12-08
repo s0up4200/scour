@@ -15,6 +15,7 @@ The interface supports these actions:
 - Delete the selected item right away with a modifier key.
 - Jump straight to the culprit inside a large folder with `g`. A culprit is the deepest child that holds more than half of the parent size.
 - Filter by category or reclaimable verdict, sort by size, age, or name, and search by name.
+- See the details of the selected row beside the list on a wide terminal: its path, size, file count, the reason for its verdict, and the largest items inside it.
 - Browse, search, and mark items while a long scan still runs. When `scour` starts, the interface shows what the scan has found so far and updates the sizes about three times a second. A rescan with `r` keeps the last complete result on screen until the new one is ready. Deleting waits until the scan ends.
 - Run with `--plain` for a terminal summary, `--json` for JSON output, or `--dry-run` to simulate deletions without changing files.
 - Follow the active Omarchy theme on Linux. If `scour` runs on Omarchy, it reads `colors.toml` for dark or light themes and reloads colors live when the theme changes. On macOS and other Linux distributions, `scour` keeps its default palette.

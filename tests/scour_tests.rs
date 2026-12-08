@@ -665,6 +665,30 @@ fn scan_path(path: &Path) -> scour::model::DirTree {
 }
 
 #[cfg(unix)]
+#[test]
+fn deleting_inside_a_folder_keeps_the_folders_above_it_largest_first() {
+    let tmp = TempDir::new("delete-order");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    for (file, bytes) in [("top/a/heavy/data", 90_000), ("top/a/light/data", 10_000), ("top/b/data", 50_000)] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), vec![b'x'; bytes]).unwrap();
+    }
+    let mut tree = scan_path(&root);
+    let top = tree.find(&root.join("top")).expect("scanned folder");
+    let names = |tree: &scour::model::DirTree| -> Vec<String> {
+        let children = tree.node(top).children.iter();
+        children.map(|id| tree.node(*id).name.clone()).collect()
+    };
+    assert_eq!(names(&tree), ["a", "b"]);
+
+    let heavy = tree.find(&root.join("top/a/heavy")).expect("scanned folder");
+    tree.mark_node_deleted(heavy);
+
+    assert_eq!(names(&tree), ["b", "a"]);
+    assert_eq!(tree.find(&root.join("top/a/heavy")), None);
+}
+
+#[cfg(unix)]
 fn allocated_bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).expect("stat test file").blocks() * 512
