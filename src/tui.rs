@@ -2497,7 +2497,7 @@ mod tests {
         let (mut app, news) = app_awaiting_news(&root, true);
         land_partial_scan(&mut app, &news, &root);
         press(&mut app, KeyCode::Char('m'));
-        assert_eq!(paths(&app, app.marked.iter().copied()), [late.clone()]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [late.as_path()]);
 
         press(&mut app, KeyCode::Char('r'));
 
