@@ -379,19 +379,22 @@ impl DirTree {
         let freed_files = self.nodes[id.0].file_count;
         self.mark_subtree_deleted(id);
 
-        let mut cursor = self.nodes[id.0].parent;
-        while let Some(pid) = cursor {
-            let parent = &mut self.nodes[pid.0];
-            parent.size = parent.size.saturating_sub(freed_size);
-            parent.file_count = parent.file_count.saturating_sub(freed_files);
-            cursor = parent.parent;
-        }
-
-        if let Some(pid) = self.nodes[id.0].parent {
-            let mut kids = std::mem::take(&mut self.nodes[pid.0].children);
+        let mut folder = self.nodes[id.0].parent;
+        if let Some(parent) = folder {
+            let mut kids = std::mem::take(&mut self.nodes[parent.0].children);
             kids.retain(|&cid| !self.nodes[cid.0].deleted);
-            kids.sort_unstable_by(|a, b| self.nodes[b.0].size.cmp(&self.nodes[a.0].size));
-            self.nodes[pid.0].children = kids;
+            self.nodes[parent.0].children = kids;
+        }
+        while let Some(shrunk) = folder {
+            let node = &mut self.nodes[shrunk.0];
+            node.size = node.size.saturating_sub(freed_size);
+            node.file_count = node.file_count.saturating_sub(freed_files);
+            folder = node.parent;
+            if let Some(above) = folder {
+                let mut kids = std::mem::take(&mut self.nodes[above.0].children);
+                kids.sort_by(|a, b| self.nodes[b.0].size.cmp(&self.nodes[a.0].size));
+                self.nodes[above.0].children = kids;
+            }
         }
         freed_size
     }
