@@ -126,7 +126,7 @@ struct ActiveScan {
 struct Place {
     folders: Vec<PathBuf>,
     selected: Option<PathBuf>,
-    marked: Vec<PathBuf>,
+    marked: Vec<(PathBuf, bool)>,
 }
 
 struct ActiveDelete {
@@ -240,7 +240,7 @@ impl App {
         let news = self
             .scanning
             .as_ref()
-            .and_then(|active| active.rx.try_recv().ok());
+            .and_then(|active| active.rx.try_iter().last());
         match news {
             None => return false,
             Some(ScanNews::Partial(tree)) => {
@@ -311,7 +311,7 @@ impl App {
         Some(Place {
             folders: self.nav_stack.iter().map(path).collect(),
             selected: self.selected_node(&visible).as_ref().map(path),
-            marked: self.marked.iter().map(path).collect(),
+            marked: self.marked.iter().map(|id| (path(id), tree.node(*id).is_dir)).collect(),
         })
     }
 
@@ -329,7 +329,7 @@ impl App {
             None => expand_summarized_node(tree, id),
         };
         for folder in &place.folders {
-            if let Some(id) = tree.find(folder).filter(|&id| tree.node(id).is_dir) {
+            if let Some(id) = tree.find_listing(folder, list).filter(|&id| tree.node(id).is_dir) {
                 list(tree, id);
                 self.nav_stack.push(id);
             }
@@ -340,7 +340,10 @@ impl App {
         self.marked = place
             .marked
             .iter()
-            .filter_map(|path| tree.find_listing(path, list))
+            .filter_map(|(path, is_dir)| {
+                tree.find_listing(path, list)
+                    .filter(|&id| tree.node(id).is_dir == *is_dir)
+            })
             .collect();
         let gone = place.marked.len() - self.marked.len();
 
@@ -2752,5 +2755,68 @@ mod tests {
         let home = rows_drawn(&mut app);
         assert!(shows(&home, "item_000"));
         assert!(!shows(&home, "item_230"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_a_folder_opened_by_a_culprit_jump_past_a_summarized_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-culprit-place");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        let core = modules.join("pkg/core");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(core.join("big.bin"), vec![b'x'; 90_000]).unwrap();
+        std::fs::write(modules.join("pkg/small.txt"), b"s").unwrap();
+        let mut app = app_showing(&root);
+        for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Enter, KeyCode::Left, KeyCode::Left, KeyCode::Char('g')] {
+            press(&mut app, key);
+        }
+        let open = [root.clone(), modules.clone(), core.clone()];
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), open);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), open);
+        assert_eq!(paths(&app, app.visible_nodes()), [core.join("big.bin")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_drops_the_mark_of_a_file_that_became_a_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-mark-kind");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let thing = root.join("thing");
+        std::fs::write(&thing, vec![b'x'; 9_000]).unwrap();
+        std::fs::write(root.join("other.txt"), b"o").unwrap();
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(paths(&app, app.marked.iter().copied()), std::slice::from_ref(&thing));
+
+        std::fs::remove_file(&thing).unwrap();
+        std::fs::create_dir(&thing).unwrap();
+        std::fs::write(thing.join("inside.bin"), vec![b'x'; 9_000]).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert!(app.marked.is_empty());
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_result_lands_ahead_of_partial_results_still_queued() {
+        let tmp = crate::testdir::TestDir::new("tui-backlog");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("file.bin"), vec![b'x'; 9_000]).unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+        news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+        news.send(ScanNews::Complete(scan_now(&root))).unwrap();
+
+        assert!(app.poll_scan());
+
+        assert!(app.scanning.is_none());
+        assert!(!app.growing);
     }
 }
