@@ -6,7 +6,7 @@ use crate::delete::{
 };
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
-use crate::scanner::{ScanOptions, expand_summarized_node, scan};
+use crate::scanner::{LiveUpdates, ScanOptions, expand_summarized_node, scan_live};
 use crate::theme::{Theme, ThemeWatcher};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -19,6 +19,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -112,9 +113,20 @@ struct FlashMessage {
     until: Instant,
 }
 
+enum ScanNews {
+    Partial(DirTree),
+    Complete(DirTree),
+}
+
 struct ActiveScan {
     progress: Arc<ScanProgress>,
-    rx: Receiver<DirTree>,
+    rx: Receiver<ScanNews>,
+}
+
+struct Place {
+    folders: Vec<PathBuf>,
+    selected: Option<PathBuf>,
+    marked: Vec<PathBuf>,
 }
 
 struct ActiveDelete {
@@ -136,6 +148,8 @@ struct App {
     theme: Theme,
     theme_watcher: ThemeWatcher,
     tree: Option<DirTree>,
+    growing: bool,
+    steered: bool,
     scanning: Option<ActiveScan>,
     deleting: Option<ActiveDelete>,
     delete_queue: VecDeque<QueuedDelete>,
@@ -175,6 +189,8 @@ impl App {
             theme,
             theme_watcher,
             tree: None,
+            growing: false,
+            steered: false,
             scanning: None,
             deleting: None,
             delete_queue: VecDeque::new(),
@@ -204,56 +220,163 @@ impl App {
             prev.progress.cancel();
         }
         let progress = Arc::new(ScanProgress::new());
-        let progress_bg = Arc::clone(&progress);
-        let scan_opts = self.opts.scan.clone();
         let (tx, rx) = mpsc::channel();
+        let (progress_bg, scan_opts) = (Arc::clone(&progress), self.opts.scan.clone());
+        let shows_partial_trees = self.shows_partial_trees();
         thread::spawn(move || {
-            let tree = scan(&scan_opts, progress_bg);
-            let _ = tx.send(tree);
+            let show = |tree| {
+                let _ = tx.send(ScanNews::Partial(tree));
+            };
+            let live = shows_partial_trees.then_some(LiveUpdates {
+                every: PARTIAL_TREE_INTERVAL,
+                show: &show,
+            });
+            let _ = tx.send(ScanNews::Complete(scan_live(&scan_opts, progress_bg, live)));
         });
         self.scanning = Some(ActiveScan { progress, rx });
     }
 
     fn poll_scan(&mut self) -> bool {
-        let finished = if let Some(active) = &self.scanning {
-            active.rx.try_recv().ok()
-        } else {
-            None
-        };
-        let landed = finished.is_some();
-        if let Some(tree) = finished {
-            let single = tree.single_path_mode;
-            let root = tree.root;
-            let elapsed = tree.elapsed;
-            let count = tree.node(root).file_count;
-            self.tree = Some(tree);
-            self.scanning = None;
-            self.marked.clear();
-            self.nav_stack.clear();
-            if single {
-                self.nav_stack.push(root);
-                self.focus = FocusPane::Items;
-            } else if self.opts.initial_category.is_none()
-                && self
-                    .tree
-                    .as_ref()
-                    .is_some_and(|t| t.category_items(Category::QuickClean).is_empty())
-            {
-                self.selected_cat_idx = 1;
-                self.cat_state.select(Some(1));
+        let news = self
+            .scanning
+            .as_ref()
+            .and_then(|active| active.rx.try_recv().ok());
+        match news {
+            None => return false,
+            Some(ScanNews::Partial(tree)) => {
+                if self.shows_partial_trees() {
+                    self.show(tree, true);
+                }
             }
-            self.item_state.select(Some(0));
-            self.set_flash(
-                format!(
-                    "Scanned {} files in {}",
-                    format::count(count),
-                    format::duration(elapsed)
-                ),
-                false,
-                Duration::from_secs(4),
-            );
+            Some(ScanNews::Complete(tree)) => {
+                let count = tree.node(tree.root).file_count;
+                let elapsed = tree.elapsed;
+                self.scanning = None;
+                let gone = match self.show(tree, false) {
+                    0 => String::new(),
+                    marks => format!(" · {marks} marked item(s) no longer exist"),
+                };
+                self.set_flash(
+                    format!(
+                        "Scanned {} files in {}{gone}",
+                        format::count(count),
+                        format::duration(elapsed)
+                    ),
+                    false,
+                    Duration::from_secs(4),
+                );
+            }
         }
-        landed
+        true
+    }
+
+    fn shows_partial_trees(&self) -> bool {
+        self.tree.is_none() || self.growing
+    }
+
+    fn show(&mut self, tree: DirTree, growing: bool) -> usize {
+        let place = self.place().filter(|_| self.steered);
+        let earlier = self.tree.replace(tree).filter(|_| growing);
+        self.growing = growing;
+        match place {
+            Some(place) => self.return_to(place, earlier.as_ref()),
+            None => {
+                self.open_first_view();
+                0
+            }
+        }
+    }
+
+    fn open_first_view(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        self.marked.clear();
+        self.nav_stack.clear();
+        if tree.single_path_mode {
+            self.nav_stack.push(tree.root);
+            self.focus = FocusPane::Items;
+        } else if self.opts.initial_category.is_none() {
+            let first = usize::from(tree.category_items(Category::QuickClean).is_empty());
+            self.selected_cat_idx = first;
+            self.cat_state.select(Some(first));
+        }
+        self.item_state.select(Some(0));
+    }
+
+    fn place(&self) -> Option<Place> {
+        let tree = self.tree.as_ref()?;
+        let path = |id: &NodeId| tree.node(*id).path.clone();
+        let visible = self.visible_nodes();
+        Some(Place {
+            folders: self.nav_stack.iter().map(path).collect(),
+            selected: self.selected_node(&visible).as_ref().map(path),
+            marked: self.marked.iter().map(path).collect(),
+        })
+    }
+
+    fn return_to(&mut self, place: Place, earlier: Option<&DirTree>) -> usize {
+        if matches!(self.overlay, Overlay::ConfirmBatch { .. }) {
+            self.overlay = Overlay::None;
+        }
+        self.nav_stack.clear();
+        self.marked.clear();
+        let Some(tree) = self.tree.as_mut() else {
+            return 0;
+        };
+        let list = |tree: &mut DirTree, id: NodeId| match earlier {
+            Some(earlier) => tree.adopt_listing(id, earlier),
+            None => expand_summarized_node(tree, id),
+        };
+        for folder in &place.folders {
+            if let Some(id) = tree.find(folder).filter(|&id| tree.node(id).is_dir) {
+                list(tree, id);
+                self.nav_stack.push(id);
+            }
+        }
+        if tree.single_path_mode && self.nav_stack.is_empty() && !place.folders.is_empty() {
+            self.nav_stack.push(tree.root);
+        }
+        self.marked = place
+            .marked
+            .iter()
+            .filter_map(|path| tree.find_listing(path, list))
+            .collect();
+        let gone = place.marked.len() - self.marked.len();
+
+        let visible = self.visible_nodes();
+        let selected = self.tree.as_ref().zip(place.selected).and_then(|(tree, path)| {
+            visible.iter().position(|&id| tree.node(id).path == path)
+        });
+        if selected.is_some() {
+            self.item_state.select(selected);
+        } else if !self.nav_stack.is_empty() || self.current_category() != Category::System {
+            self.clamp_item_selection(visible.len());
+        }
+        gone
+    }
+
+    fn scan_percent(&self) -> Option<u64> {
+        let scanned = self.scanning.as_ref()?.progress.snapshot().files;
+        let tree = self.tree.as_ref().filter(|_| !self.growing)?;
+        let expected = Some(tree.node(tree.root).file_count).filter(|&files| files > 0)?;
+        Some((scanned.saturating_mul(100) / expected).min(99))
+    }
+
+    fn deletes_wait_for_scan(&mut self) -> bool {
+        if self.scanning.is_none() {
+            return false;
+        }
+        let progress = self
+            .scan_percent()
+            .map(|percent| format!(" ({percent}%)"))
+            .unwrap_or_default();
+        self.set_flash(
+            format!("Still scanning{progress} — deleting unlocks when the scan ends"),
+            true,
+            Duration::from_secs(3),
+        );
+        true
     }
 
     fn poll_delete(&mut self) {
@@ -328,6 +451,9 @@ impl App {
     }
 
     fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
+        if self.deletes_wait_for_scan() {
+            return;
+        }
         let filtered: Vec<NodeId> = {
             let Some(tree) = &self.tree else {
                 return;
@@ -534,6 +660,7 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        self.steered = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if let Some(active) = &self.scanning {
                 active.progress.cancel();
@@ -916,6 +1043,9 @@ impl App {
     }
 
     fn open_batch_confirm(&mut self) {
+        if self.deletes_wait_for_scan() {
+            return;
+        }
         let Some(tree) = &self.tree else {
             return;
         };
@@ -1065,6 +1195,7 @@ impl Drop for TerminalGuard {
 }
 
 const SCAN_RESULT_CHECK: Duration = Duration::from_millis(5);
+const PARTIAL_TREE_INTERVAL: Duration = Duration::from_millis(300);
 
 pub fn run(opts: TuiOptions) -> io::Result<()> {
     enable_raw_mode()?;
@@ -1301,17 +1432,24 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" scour ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
         Span::styled(
             format!(
-                " {} · {} files in {}",
+                " {} · {} files {}",
                 shorten_home(&tree.scan_path, &tree.home_path),
                 format::count(tree.node(tree.root).file_count),
-                format::duration(tree.elapsed),
+                if app.growing {
+                    "so far".to_string()
+                } else {
+                    format!("in {}", format::duration(tree.elapsed))
+                },
             ),
             Style::default().fg(t.fg),
         ),
     ];
     if app.scanning.is_some() {
         top_spans.push(Span::styled(
-            "  [RESCANNING...]",
+            match app.scan_percent() {
+                Some(percent) => format!("  [SCANNING {percent}%]"),
+                None => "  [SCANNING...]".to_string(),
+            },
             Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
         ));
     }
@@ -2064,26 +2202,478 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn app_showing(dir: &std::path::Path) -> App {
+    fn scan_now(dir: &std::path::Path) -> DirTree {
+        crate::scanner::scan(
+            &ScanOptions {
+                path: Some(dir.to_path_buf()),
+                include_system: false,
+            },
+            Arc::new(ScanProgress::new()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn expect_news(app: &mut App) -> mpsc::Sender<ScanNews> {
+        if let Some(running) = &app.scanning {
+            running.progress.cancel();
+        }
+        let (tx, rx) = mpsc::channel();
+        app.scanning = Some(ActiveScan {
+            progress: Arc::new(ScanProgress::new()),
+            rx,
+        });
+        tx
+    }
+
+    #[cfg(unix)]
+    fn app_awaiting_news(
+        dir: &std::path::Path,
+        dry_run: bool,
+    ) -> (App, mpsc::Sender<ScanNews>) {
         let mut app = App::new(TuiOptions {
             scan: ScanOptions {
                 path: Some(dir.to_path_buf()),
                 include_system: false,
             },
             initial_category: None,
-            dry_run: true,
+            dry_run,
         });
-        let running = app.scanning.take().expect("scan started");
-        let tree = running.rx.recv().expect("scan result");
-        let (tx, rx) = mpsc::channel();
-        tx.send(tree).expect("hand the scan result back");
-        app.scanning = Some(ActiveScan {
-            progress: running.progress,
-            rx,
-        });
+        let news = expect_news(&mut app);
+        (app, news)
+    }
+
+    #[cfg(unix)]
+    fn land_fresh_scan(app: &mut App, news: &mpsc::Sender<ScanNews>, dir: &std::path::Path) {
+        news.send(ScanNews::Complete(scan_now(dir))).unwrap();
         assert!(app.poll_scan());
         assert!(!app.poll_scan());
+    }
+
+    #[cfg(unix)]
+    fn app_showing(dir: &std::path::Path) -> App {
+        let (mut app, news) = app_awaiting_news(dir, true);
+        land_fresh_scan(&mut app, &news, dir);
         app
+    }
+
+    #[cfg(unix)]
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[cfg(unix)]
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(400, 30)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn paths(app: &App, ids: impl IntoIterator<Item = NodeId>) -> Vec<PathBuf> {
+        let tree = app.tree.as_ref().expect("shown tree");
+        let mut paths: Vec<PathBuf> = ids.into_iter().map(|id| tree.node(id).path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    #[cfg(unix)]
+    fn flash_text(app: &App) -> &str {
+        app.active_flash().map_or("", |flash| flash.text.as_str())
+    }
+
+    #[cfg(unix)]
+    fn files_scanned(app: &App, files: u64) {
+        let running = app.scanning.as_ref().expect("scan still running");
+        running.progress.files.store(files, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescan_keeps_the_last_result_on_screen_and_deleting_waits_for_it() {
+        let tmp = crate::testdir::TestDir::new("tui-rescan");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(root.join("notes.txt"), b"n").unwrap();
+        let mut app = app_showing(&root);
+        let news = expect_news(&mut app);
+
+        files_scanned(&app, 1);
+        let shown = screen(&mut app);
+        assert!(shown.contains("2 files in ") && shown.contains("  [SCANNING 50%]"), "{shown}");
+        files_scanned(&app, 7);
+        assert!(screen(&mut app).contains("[SCANNING 99%]"));
+
+        std::fs::remove_file(root.join("notes.txt")).unwrap();
+        news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+        assert!(app.poll_scan());
+        assert!(screen(&mut app).contains("notes.txt"));
+
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deleting.is_none());
+        assert_eq!(flash_text(&app), "Still scanning (99%) — deleting unlocks when the scan ends");
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        app.flash = None;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(flash_text(&app), "Still scanning (99%) — deleting unlocks when the scan ends");
+
+        land_fresh_scan(&mut app, &news, &root);
+        assert!(app.scanning.is_none());
+        let shown = screen(&mut app);
+        assert!(!shown.contains("SCANNING") && !shown.contains("notes.txt"), "{shown}");
+        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Overlay::ConfirmBatch { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_scan_shows_what_it_has_found_so_far_and_deleting_waits_for_it() {
+        let tmp = crate::testdir::TestDir::new("tui-partial");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("early.bin"), vec![b'e'; 9_000]).unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        assert!(!screen(&mut app).contains("early.bin"));
+
+        news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+        assert!(app.poll_scan());
+        files_scanned(&app, 1);
+        let shown = screen(&mut app);
+        assert!(shown.contains("1 files so far  [SCANNING...]"), "{shown}");
+        assert!(shown.contains("early.bin"));
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deleting.is_none());
+        assert_eq!(flash_text(&app), "Still scanning — deleting unlocks when the scan ends");
+
+        std::fs::write(root.join("late.bin"), vec![b'l'; 90_000]).unwrap();
+        news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+        assert!(app.poll_scan());
+        let shown = screen(&mut app);
+        assert!(shown.contains("2 files so far  [SCANNING...]"), "{shown}");
+        assert!(shown.contains("late.bin"));
+
+        land_fresh_scan(&mut app, &news, &root);
+        let shown = screen(&mut app);
+        assert!(!shown.contains("so far") && !shown.contains("SCANNING"), "{shown}");
+        assert!(flash_text(&app).starts_with("Scanned 2 files in "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selection_follows_the_largest_item_until_a_key_is_pressed() {
+        let tmp = crate::testdir::TestDir::new("tui-steer");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("first.bin"), vec![b'f'; 9_000]).unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        let selected = |app: &App| {
+            let visible = app.visible_nodes();
+            paths(app, app.selected_node(&visible))
+        };
+        let grow = |app: &mut App, name: &str, bytes: usize| {
+            std::fs::write(root.join(name), vec![b'g'; bytes]).unwrap();
+            news.send(ScanNews::Partial(scan_now(&root))).unwrap();
+            assert!(app.poll_scan());
+        };
+
+        grow(&mut app, "second.bin", 90_000);
+        assert_eq!(selected(&app), [root.join("second.bin")]);
+        grow(&mut app, "third.bin", 900_000);
+        assert_eq!(selected(&app), [root.join("third.bin")]);
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), [root.join("second.bin")]);
+        grow(&mut app, "fourth.bin", 9_000_000);
+        assert_eq!(selected(&app), [root.join("second.bin")]);
+    }
+
+    #[cfg(unix)]
+    fn land_partial_scan(app: &mut App, news: &mpsc::Sender<ScanNews>, dir: &std::path::Path) {
+        news.send(ScanNews::Partial(scan_now(dir))).unwrap();
+        assert!(app.poll_scan());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_folders_keep_their_listing_until_the_scan_ends() {
+        let tmp = crate::testdir::TestDir::new("tui-partial-open");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir_all(modules.join("pkg")).unwrap();
+        std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("pkg/index.js")]);
+
+        std::fs::remove_file(modules.join("dep.js")).unwrap();
+        land_partial_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("pkg/index.js")]);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("dep.js"), modules.join("pkg")]);
+
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("pkg")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marks_inside_a_folder_that_was_left_stay_until_the_scan_ends() {
+        let tmp = crate::testdir::TestDir::new("tui-partial-marks");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir_all(modules.join("pkg")).unwrap();
+        std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        for key in [KeyCode::Enter, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Left] {
+            press(&mut app, key);
+        }
+        let marked = [modules.join("dep.js"), modules.join("pkg")];
+        assert_eq!(paths(&app, app.marked.iter().copied()), marked);
+
+        std::fs::remove_file(modules.join("dep.js")).unwrap();
+        land_partial_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), marked);
+        assert_eq!(flash_text(&app), "");
+
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_folder_keeps_the_files_its_first_listing_left_out() {
+        let tmp = crate::testdir::TestDir::new("tui-partial-files");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let work = root.join("proj/work");
+        std::fs::create_dir_all(work.join("cache")).unwrap();
+        std::fs::write(work.join("cache/blob"), vec![b'x'; 9_000]).unwrap();
+        for (name, size) in [("a.txt", 2_000), ("b.txt", 1_000), ("c.txt", 500)] {
+            std::fs::write(work.join(name), vec![b'x'; size]).unwrap();
+        }
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let listed = paths(&app, app.visible_nodes());
+        assert_eq!(listed, ["a.txt", "b.txt", "c.txt", "cache"].map(|name| work.join(name)));
+
+        land_partial_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.visible_nodes()), listed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_view_opens_quick_clean_as_soon_as_the_scan_finds_something_for_it() {
+        let tmp = crate::testdir::TestDir::new("tui-first-view");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), vec![b'x'; 9_000]).unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        let home_scan = |quick_clean: bool| {
+            let mut tree = scan_now(&root);
+            tree.single_path_mode = false;
+            if !quick_clean {
+                tree.quick_clean.clear();
+            }
+            assert_eq!(tree.category_items(Category::QuickClean).is_empty(), !quick_clean);
+            tree
+        };
+
+        news.send(ScanNews::Partial(home_scan(false))).unwrap();
+        assert!(app.poll_scan());
+        assert_eq!(app.selected_cat_idx, 1);
+        news.send(ScanNews::Partial(home_scan(true))).unwrap();
+        assert!(app.poll_scan());
+        assert_eq!(app.selected_cat_idx, 0);
+        assert_eq!(app.cat_state.selected(), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_the_open_folder_the_selection_and_the_marks() {
+        let tmp = crate::testdir::TestDir::new("tui-place");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let src = root.join("proj/src");
+        std::fs::create_dir_all(&src).unwrap();
+        for (name, size) in [("a.txt", 30_000), ("b.txt", 20_000), ("c.txt", 10_000), ("d.txt", 5_000)] {
+            std::fs::write(src.join(name), vec![b'x'; size]).unwrap();
+        }
+        std::fs::write(root.join("other.txt"), b"o").unwrap();
+        let mut app = app_showing(&root);
+        let selected = |app: &App| {
+            let visible = app.visible_nodes();
+            paths(app, app.selected_node(&visible))
+        };
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        for key in [KeyCode::Down, KeyCode::Down, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Up, KeyCode::Up] {
+            press(&mut app, key);
+        }
+        assert_eq!(selected(&app), [src.join("b.txt")]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt"), src.join("d.txt")]);
+
+        std::fs::write(src.join("b.txt"), vec![b'x'; 60_000]).unwrap();
+        std::fs::remove_file(src.join("d.txt")).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        let open_folders: Vec<PathBuf> = {
+            let tree = app.tree.as_ref().unwrap();
+            app.nav_stack.iter().map(|&id| tree.node(id).path.clone()).collect()
+        };
+        assert_eq!(open_folders, [root.clone(), root.join("proj"), src.clone()]);
+        assert_eq!(app.item_state.selected(), Some(0));
+        assert_eq!(selected(&app), [src.join("b.txt")]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt")]);
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+
+        std::fs::remove_dir_all(&src).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.clone(), root.join("proj")]);
+        assert!(app.marked.is_empty());
+        assert_eq!(app.item_state.selected(), None);
+
+        std::fs::remove_dir(root.join("proj")).unwrap();
+        std::fs::write(root.join("proj"), b"now a file").unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_reopens_a_summarized_folder_that_was_open() {
+        let tmp = crate::testdir::TestDir::new("tui-reopen");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(root.join("node_modules/dep.js"), b"d").unwrap();
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Enter);
+        let listed = paths(&app, app.visible_nodes());
+        assert_eq!(listed, [root.join("node_modules/dep.js"), root.join("node_modules/pkg")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.visible_nodes()), listed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_marks_inside_a_summarized_folder_that_was_left() {
+        let tmp = crate::testdir::TestDir::new("tui-marks-left");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir_all(modules.join("pkg")).unwrap();
+        std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let mut app = app_showing(&root);
+        for key in [KeyCode::Enter, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Left] {
+            press(&mut app, key);
+        }
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("dep.js"), modules.join("pkg")]);
+
+        std::fs::remove_file(modules.join("dep.js")).unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
+        assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_finds_a_mark_without_listing_the_omitted_files_of_its_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-marks-partial");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let work = root.join("proj/work");
+        std::fs::create_dir_all(work.join("cache")).unwrap();
+        std::fs::write(work.join("cache/blob"), vec![b'x'; 9_000]).unwrap();
+        for (name, size) in [("a.txt", 2_000), ("b.txt", 1_000), ("c.txt", 500)] {
+            std::fs::write(work.join(name), vec![b'x'; size]).unwrap();
+        }
+        let partial = |app: &App| {
+            let tree = app.tree.as_ref().expect("shown tree");
+            tree.node(tree.find(&work).expect("work folder")).partial_files
+        };
+        let mut app = app_showing(&root);
+        assert!(partial(&app));
+        for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Char('m'), KeyCode::Left, KeyCode::Left] {
+            press(&mut app, key);
+        }
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+        assert!(partial(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_keeps_a_category_view_of_a_folder_scan() {
+        let tmp = crate::testdir::TestDir::new("tui-category-view");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for (project, size) in [("big", 9_000), ("small", 4_000)] {
+            std::fs::create_dir_all(root.join(project).join("node_modules")).unwrap();
+            std::fs::write(root.join(project).join("node_modules/dep.js"), vec![b'x'; size]).unwrap();
+        }
+        let mut app = app_showing(&root);
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Down);
+        let selected = |app: &App| {
+            let visible = app.visible_nodes();
+            paths(app, app.selected_node(&visible))
+        };
+        assert_eq!(paths(&app, app.visible_nodes()), [root.join("big/node_modules"), root.join("small/node_modules")]);
+        assert_eq!(selected(&app), [root.join("small/node_modules")]);
+
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert!(app.nav_stack.is_empty());
+        assert_eq!(app.current_category(), Category::QuickClean);
+        assert_eq!(selected(&app), [root.join("small/node_modules")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_scan_lists_a_scanned_folder_that_became_a_file() {
+        let tmp = crate::testdir::TestDir::new("tui-root-file");
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("scanned");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), b"n").unwrap();
+        let mut app = app_showing(&root);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"now a file").unwrap();
+        let news = expect_news(&mut app);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root]);
     }
 
     #[cfg(unix)]
@@ -2124,7 +2714,6 @@ mod tests {
             std::fs::write(tmp.path().join(format!("item_{i:03}")), b"x").unwrap();
         }
         let mut app = app_showing(tmp.path());
-        let press = |app: &mut App, code: KeyCode| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         press(&mut app, KeyCode::Char('s'));
         press(&mut app, KeyCode::Char('s'));
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();

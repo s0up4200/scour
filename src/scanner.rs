@@ -1,9 +1,10 @@
 use crate::classify::{
-    category_for_top_home_entry, classify_path, is_agent_container_name, is_protected,
+    Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
+    is_protected,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
-use crate::model::{Category, DirTree, Node, NodeId, ScanProgress, Verdict};
+use crate::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, SystemHint, Verdict};
 #[cfg(unix)]
 use crate::walk;
 #[cfg(not(unix))]
@@ -12,8 +13,11 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) const NO_PARENT: usize = usize::MAX;
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -40,6 +44,17 @@ pub(crate) fn io_pool() -> &'static rayon::ThreadPool {
             .thread_name(|i| format!("scour-io-{i}"))
             .build()
             .expect("build scour cpu pool")
+    })
+}
+
+pub(crate) fn expand_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(io_threads())
+            .thread_name(|i| format!("scour-expand-{i}"))
+            .build()
+            .expect("build scour expand pool")
     })
 }
 
@@ -86,6 +101,7 @@ impl SumAcc {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RawNode {
     pub(crate) id: usize,
     pub(crate) parent: usize,
@@ -174,6 +190,11 @@ impl NodeSink {
             .push(node);
     }
 
+    fn copy_new_into(&self, seen: &mut Vec<RawNode>) {
+        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        seen.extend_from_slice(&nodes[seen.len()..]);
+    }
+
     pub(crate) fn push_with_files(&self, node: RawNode, mut files: Vec<RawNode>) {
         if files.is_empty() {
             return self.push(node);
@@ -196,43 +217,115 @@ pub struct ScanOptions {
     pub include_system: bool,
 }
 
-pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
-    let xdg = XdgDirs::detect();
-    let now_secs = now_epoch_secs();
-    let single_path_mode = opts.path.is_some();
-    let scan_path = opts.path.clone().unwrap_or_else(|| xdg.home.clone());
-    let scan_path = fs::canonicalize(&scan_path).unwrap_or(scan_path);
-    let disk = query_disk_stats(&scan_path);
+struct ScanTarget {
+    path: PathBuf,
+    single_path_mode: bool,
+    include_system: bool,
+}
 
-    let sink = NodeSink::starting_at(0);
-    let root_id = NodeId(sink.reserve_ids(1));
-    let system_hints = walk::scan(
-        &scan_path,
-        &xdg,
-        &sink,
-        root_id.0,
-        &progress,
-        !single_path_mode && opts.include_system,
-    );
-    let nodes = assemble(sink, &xdg, now_secs);
-
-    let category_roots = build_category_roots(&nodes, root_id, single_path_mode, &xdg);
-    let quick_clean = collect_quick_clean(&nodes, root_id, &xdg);
-
-    DirTree {
-        root: root_id,
-        scan_path,
-        home_path: xdg.home,
-        single_path_mode,
-        nodes,
-        category_roots,
-        quick_clean,
-        system_hints,
-        disk,
-        elapsed: progress.started_at.elapsed(),
-        skipped_entries: progress.skipped.load(Ordering::Relaxed),
-        now_secs,
+impl ScanTarget {
+    fn of(opts: &ScanOptions, xdg: &XdgDirs) -> Self {
+        let single_path_mode = opts.path.is_some();
+        let path = opts.path.clone().unwrap_or_else(|| xdg.home.clone());
+        Self {
+            path: fs::canonicalize(&path).unwrap_or(path),
+            single_path_mode,
+            include_system: !single_path_mode && opts.include_system,
+        }
     }
+}
+
+pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
+    scan_live(opts, progress, None)
+}
+
+pub struct LiveUpdates<'a> {
+    pub every: Duration,
+    pub show: &'a (dyn Fn(DirTree) + Sync),
+}
+
+struct Scanned<'a> {
+    root: NodeId,
+    target: &'a ScanTarget,
+    xdg: &'a XdgDirs,
+    disk: DiskStats,
+    progress: &'a ScanProgress,
+    now_secs: i64,
+}
+
+impl Scanned<'_> {
+    fn tree(&self, nodes: Vec<Node>, system_hints: Vec<SystemHint>) -> DirTree {
+        let ScanTarget {
+            path,
+            single_path_mode,
+            ..
+        } = self.target;
+        let category_roots = build_category_roots(&nodes, self.root, *single_path_mode, self.xdg);
+        let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg);
+        DirTree {
+            root: self.root,
+            scan_path: path.clone(),
+            home_path: self.xdg.home.clone(),
+            single_path_mode: *single_path_mode,
+            nodes,
+            category_roots,
+            quick_clean,
+            system_hints,
+            disk: self.disk,
+            elapsed: self.progress.started_at.elapsed(),
+            skipped_entries: self.progress.skipped.load(Ordering::Relaxed),
+            now_secs: self.now_secs,
+        }
+    }
+}
+
+pub fn scan_live(
+    opts: &ScanOptions,
+    progress: Arc<ScanProgress>,
+    live: Option<LiveUpdates<'_>>,
+) -> DirTree {
+    let xdg = XdgDirs::detect();
+    let target = ScanTarget::of(opts, &xdg);
+    let sink = NodeSink::starting_at(0);
+    let scanned = Scanned {
+        root: NodeId(sink.reserve_ids(1)),
+        target: &target,
+        xdg: &xdg,
+        disk: query_disk_stats(&target.path),
+        progress: &progress,
+        now_secs: now_epoch_secs(),
+    };
+
+    let over = AtomicBool::new(false);
+    let system_hints = thread::scope(|threads| {
+        let (finished, scanning) = mpsc::channel::<()>();
+        if let Some(live) = &live {
+            let mut partial = Partial::of(&sink, &scanned, &over);
+            threads.spawn(move || {
+                let mut wait = live.every;
+                while scanning.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                    let started = Instant::now();
+                    if let Some(tree) = partial.tree() {
+                        (live.show)(tree);
+                    }
+                    wait = live.every.max(started.elapsed() * PARTIAL_TREE_REST);
+                }
+            });
+        }
+        let system_hints = walk::scan(
+            &target.path,
+            &xdg,
+            &sink,
+            scanned.root.0,
+            &progress,
+            target.include_system,
+        );
+        over.store(true, Ordering::Relaxed);
+        drop(finished);
+        system_hints
+    });
+    let nodes = assemble(sink, &xdg, scanned.now_secs);
+    scanned.tree(nodes, system_hints)
 }
 
 pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
@@ -257,7 +350,7 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
         return;
     }
 
-    let fresh = assemble(sink, &xdg, tree.now_secs);
+    let fresh = assemble_on(expand_pool(), sink, &xdg, tree.now_secs);
     let mut child_ids = if was_summarized {
         Vec::new()
     } else {
@@ -269,12 +362,116 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
     tree.nodes[id.0].children = child_ids;
 }
 
+const PARTIAL_TREE_REST: u32 = 4;
+
+struct Class {
+    mtime_secs: i64,
+    verdict: Classification,
+    category: Category,
+}
+
+impl Class {
+    fn of(node: &Node, xdg: &XdgDirs, now_secs: i64) -> Self {
+        Self {
+            mtime_secs: node.mtime_secs,
+            verdict: classify_path(
+                &node.path,
+                node.is_dir,
+                node.is_symlink,
+                node.mtime_secs,
+                now_secs,
+                xdg,
+            ),
+            category: category_for_top_home_entry(&node.path, xdg),
+        }
+    }
+}
+
+struct Partial<'a> {
+    sink: &'a NodeSink,
+    scanned: &'a Scanned<'a>,
+    over: &'a AtomicBool,
+    seen: Vec<RawNode>,
+    classes: Vec<Option<Class>>,
+}
+
+impl<'a> Partial<'a> {
+    fn of(sink: &'a NodeSink, scanned: &'a Scanned<'a>, over: &'a AtomicBool) -> Self {
+        Self {
+            sink,
+            scanned,
+            over,
+            seen: Vec::new(),
+            classes: Vec::new(),
+        }
+    }
+
+    fn tree(&mut self) -> Option<DirTree> {
+        self.sink.copy_new_into(&mut self.seen);
+        if !self.seen.iter().any(|raw| raw.id == self.scanned.root.0) {
+            return None;
+        }
+        let first_id = self.sink.first_id;
+        let id_end = self.sink.next_id.load(Ordering::Relaxed);
+        let mut raw = self.seen.clone();
+        raw.sort_unstable_by_key(|r| r.id);
+        let raw_ids: Vec<usize> = raw.iter().map(|r| r.id).collect();
+        let mut nodes = link(first_id, id_end, raw);
+
+        let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
+        self.classes.resize_with(id_end - first_id, || None);
+        for (node, raw_id) in nodes.iter_mut().zip(raw_ids) {
+            if self.over.load(Ordering::Relaxed) {
+                return None;
+            }
+            order_children(node, &sizes, first_id);
+            let class = match &mut self.classes[raw_id - first_id] {
+                Some(class) if class.mtime_secs == node.mtime_secs => class,
+                slot => slot.insert(Class::of(node, self.scanned.xdg, self.scanned.now_secs)),
+            };
+            node.verdict = class.verdict.verdict;
+            node.reason = class.verdict.reason.clone();
+            node.category = class.category;
+        }
+        Some(self.scanned.tree(nodes, Vec::new()))
+    }
+}
+
 fn assemble(sink: NodeSink, xdg: &XdgDirs, now_secs: i64) -> Vec<Node> {
+    assemble_on(io_pool(), sink, xdg, now_secs)
+}
+
+fn assemble_on(
+    pool: &rayon::ThreadPool,
+    sink: NodeSink,
+    xdg: &XdgDirs,
+    now_secs: i64,
+) -> Vec<Node> {
     let first_id = sink.first_id;
-    let id_end = sink.next_id.into_inner();
     let mut raw = sink.nodes.into_inner().unwrap_or_else(|e| e.into_inner());
     raw.sort_unstable_by_key(|r| r.id);
+    let mut nodes = link(first_id, sink.next_id.into_inner(), raw);
 
+    let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
+    pool.install(|| {
+        nodes.par_iter_mut().for_each(|node| {
+            order_children(node, &sizes, first_id);
+            let class = Class::of(node, xdg, now_secs);
+            node.verdict = class.verdict.verdict;
+            node.reason = class.verdict.reason;
+            node.category = class.category;
+        });
+    });
+    nodes
+}
+
+fn order_children(node: &mut Node, sizes: &[u64], first_id: usize) {
+    node.children.reverse();
+    node.children
+        .sort_by(|a, b| sizes[b.0 - first_id].cmp(&sizes[a.0 - first_id]));
+}
+
+fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
     let mut dense = vec![NO_PARENT; id_end - first_id];
     for (index, r) in raw.iter().enumerate() {
         dense[r.id - first_id] = first_id + index;
@@ -345,25 +542,6 @@ fn assemble(sink: NodeSink, xdg: &XdgDirs, now_secs: i64) -> Vec<Node> {
         }
     }
 
-    let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
-    io_pool().install(|| {
-        nodes.par_iter_mut().for_each(|node| {
-            node.children.reverse();
-            node.children
-                .sort_by(|a, b| sizes[b.0 - first_id].cmp(&sizes[a.0 - first_id]));
-            let class = classify_path(
-                &node.path,
-                node.is_dir,
-                node.is_symlink,
-                node.mtime_secs,
-                now_secs,
-                xdg,
-            );
-            node.verdict = class.verdict;
-            node.reason = class.reason;
-            node.category = category_for_top_home_entry(&node.path, xdg);
-        });
-    });
     nodes
 }
 
@@ -557,6 +735,40 @@ mod tests {
     #[cfg(unix)]
     use std::collections::BTreeMap;
 
+    #[cfg(unix)]
+    #[test]
+    fn folder_opens_while_every_scan_worker_is_busy() {
+        let tmp = TestDir::new("expand-busy");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), b"x").unwrap();
+        let opts = ScanOptions {
+            path: Some(root.clone()),
+            include_system: false,
+        };
+        let mut tree = scan(&opts, Arc::new(ScanProgress::new()));
+        let modules = tree.find(&root.join("node_modules")).expect("scanned folder");
+        assert!(tree.node(modules).summarized);
+
+        let busy = Arc::new(std::sync::Barrier::new(io_threads() + 1));
+        let release = Arc::new(std::sync::Barrier::new(io_threads() + 1));
+        let (held, let_go) = (Arc::clone(&busy), Arc::clone(&release));
+        io_pool().spawn_broadcast(move |_| {
+            held.wait();
+            let_go.wait();
+        });
+        busy.wait();
+        let (opened, listing) = mpsc::channel();
+        thread::spawn(move || {
+            expand_summarized_node(&mut tree, modules);
+            let _ = opened.send(tree.node(modules).children.len());
+        });
+        let listed = listing.recv_timeout(Duration::from_secs(5));
+        release.wait();
+
+        assert_eq!(listed, Ok(1));
+    }
+
     fn fake_xdg() -> XdgDirs {
         XdgDirs::from_home(PathBuf::from("/fake/home"))
     }
@@ -580,6 +792,139 @@ mod tests {
         );
         node.id = id;
         node
+    }
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 1_000 * DAY;
+
+    fn scan_of_t<R>(sink: &NodeSink, check: impl FnOnce(&mut Partial<'_>, &AtomicBool) -> R) -> R {
+        let (xdg, progress, over) = (fake_xdg(), ScanProgress::new(), AtomicBool::new(false));
+        let target = ScanTarget {
+            path: PathBuf::from("/t"),
+            single_path_mode: true,
+            include_system: false,
+        };
+        let scanned = Scanned {
+            root: NodeId(0),
+            target: &target,
+            xdg: &xdg,
+            disk: DiskStats::default(),
+            progress: &progress,
+            now_secs: NOW,
+        };
+        check(&mut Partial::of(sink, &scanned, &over), &over)
+    }
+
+    fn shape(nodes: &[Node]) -> Vec<String> {
+        nodes
+            .iter()
+            .map(|n| {
+                format!(
+                    "{} {:?} in {:?} holds {:?}: {} bytes, {} files, mtime {}, {:?} {:?} {:?}",
+                    n.id.0,
+                    n.path,
+                    n.parent,
+                    n.children,
+                    n.size,
+                    n.file_count,
+                    n.mtime_secs,
+                    n.verdict,
+                    n.reason,
+                    n.category,
+                )
+            })
+            .collect()
+    }
+
+    fn sizes(tree: &DirTree) -> Vec<(&str, u64, u64)> {
+        tree.nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.size, n.file_count))
+            .collect()
+    }
+
+    #[test]
+    fn partial_tree_holds_what_the_scan_has_listed_so_far() {
+        let sink = NodeSink::starting_at(0);
+        sink.reserve_ids(5);
+        sink.push(dir(0, NO_PARENT, "root", 0, 0));
+        sink.push(dir(1, 0, "a", 100, 1));
+        sink.push(file(3, 1, "big", 100));
+
+        let last = scan_of_t(&sink, |partial, _| {
+            let tree = partial.tree().expect("the scanned folder is listed");
+            assert_eq!(sizes(&tree), [("root", 100, 1), ("a", 100, 1), ("big", 100, 1)]);
+            assert_eq!(tree.root, NodeId(0));
+            assert_eq!(tree.scan_path, Path::new("/t"));
+
+            let growing = Arc::new(SumAcc::default());
+            growing.add(10, 1, 0);
+            let mut summed = dir(4, 0, "summed", 0, 0);
+            summed.summarize_into(&growing);
+            sink.push(summed);
+            sink.push(dir(2, 0, "b", 50, 2));
+            let tree = partial.tree().expect("still scanning");
+            assert_eq!(
+                sizes(&tree),
+                [("root", 160, 4), ("a", 100, 1), ("b", 50, 2), ("big", 100, 1), ("summed", 10, 1)]
+            );
+
+            growing.add(990, 9, 0);
+            let tree = partial.tree().expect("still scanning");
+            assert_eq!(tree.node(tree.root).size, 1_150);
+            let largest_first: Vec<&str> = tree
+                .node(tree.root)
+                .children
+                .iter()
+                .map(|&id| tree.node(id).name.as_str())
+                .collect();
+            assert_eq!(largest_first, ["summed", "a", "b"]);
+            shape(&tree.nodes)
+        });
+
+        assert_eq!(last, shape(&assemble(sink, &fake_xdg(), NOW)));
+    }
+
+    #[test]
+    fn partial_tree_judges_a_folder_again_when_a_newer_subfolder_turns_up() {
+        let sink = NodeSink::starting_at(0);
+        sink.reserve_ids(3);
+        sink.push(dir(0, NO_PARENT, "root", 0, 0));
+        let mut untouched = dir(1, 0, "untouched", 5, 1);
+        untouched.mtime_secs = DAY;
+        sink.push(untouched);
+
+        let last = scan_of_t(&sink, |partial, _| {
+            let tree = partial.tree().expect("the scanned folder is listed");
+            assert_eq!(tree.nodes[1].verdict, Verdict::Unused);
+            assert_eq!(tree.nodes[1].reason, "untouched for over a year");
+
+            let mut recent = dir(2, 1, "recent", 5, 1);
+            recent.mtime_secs = NOW - DAY;
+            sink.push(recent);
+            let tree = partial.tree().expect("still scanning");
+            assert_eq!(tree.nodes[1].verdict, Verdict::Yours);
+            shape(&tree.nodes)
+        });
+
+        assert_eq!(last, shape(&assemble(sink, &fake_xdg(), NOW)));
+    }
+
+    #[test]
+    fn partial_tree_waits_for_the_scanned_folder_and_ends_with_the_scan() {
+        let sink = NodeSink::starting_at(0);
+        sink.reserve_ids(2);
+        sink.push(dir(1, 0, "a", 100, 1));
+
+        scan_of_t(&sink, |partial, over| {
+            assert!(partial.tree().is_none());
+            sink.push(dir(0, NO_PARENT, "root", 0, 0));
+            assert_eq!(partial.tree().map(|tree| tree.nodes.len()), Some(2));
+            assert_eq!(partial.tree().map(|tree| tree.nodes.len()), Some(2));
+
+            over.store(true, Ordering::Relaxed);
+            assert!(partial.tree().is_none());
+        });
     }
 
     #[test]

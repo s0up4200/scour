@@ -772,6 +772,10 @@ fn crowded_summarized_directory_counts_every_file() {
 #[cfg(unix)]
 mod generated_trees {
     use super::*;
+    use scour::model::{DirTree, NodeId};
+    use scour::scanner::{LiveUpdates, scan_live};
+    use std::sync::Mutex;
+    use std::time::Duration;
     use std::collections::{BTreeMap, HashSet};
     use std::os::unix::fs::MetadataExt;
 
@@ -874,6 +878,190 @@ mod generated_trees {
                     node.path.display()
                 );
             }
+        }
+    }
+
+    fn give_each_file_its_own_data(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let (path, meta) = (entry.path(), entry.metadata().unwrap());
+            if meta.is_dir() {
+                give_each_file_its_own_data(&path);
+            } else if meta.is_file() && meta.nlink() > 1 {
+                let data = fs::read(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, data).unwrap();
+            }
+        }
+    }
+
+    fn picture(tree: &DirTree) -> String {
+        let path_of = |id: &NodeId| tree.node(*id).path.clone();
+        let live = |id: &&NodeId| !tree.node(**id).deleted;
+        let mut entries: Vec<String> = tree
+            .nodes
+            .iter()
+            .filter(|node| !node.deleted)
+            .map(|node| {
+                let mut children: Vec<PathBuf> = node.children.iter().filter(live).map(path_of).collect();
+                children.sort();
+                format!(
+                    "{:?} {:?} in {:?}: {} bytes, {} files, dir {}, symlink {}, mtime {}, {:?} {:?} {:?}, summarized {}, partial {}, holds {:?}",
+                    node.path,
+                    node.name,
+                    node.parent.as_ref().map(path_of),
+                    node.size,
+                    node.file_count,
+                    node.is_dir,
+                    node.is_symlink,
+                    node.mtime_secs,
+                    node.category,
+                    node.verdict,
+                    node.reason,
+                    node.summarized,
+                    node.partial_files,
+                    children,
+                )
+            })
+            .collect();
+        entries.sort();
+        let sorted = |ids: &[NodeId]| {
+            let mut paths: Vec<PathBuf> = ids.iter().filter(live).map(path_of).collect();
+            paths.sort();
+            paths
+        };
+        let roots: Vec<_> = tree
+            .category_roots
+            .iter()
+            .map(|(category, ids)| (category, sorted(ids)))
+            .collect();
+        let quick_clean = sorted(&tree.quick_clean);
+        format!(
+            "{entries:#?}\n{roots:?}\n{quick_clean:?}\n{:?}",
+            (
+                &tree.scan_path,
+                &tree.home_path,
+                tree.single_path_mode,
+                tree.skipped_entries,
+                &tree.system_hints,
+            )
+        )
+    }
+
+    #[test]
+    fn listing_carried_over_from_an_earlier_tree_equals_one_read_from_disk() {
+        for seed in 1..=8u64 {
+            let tmp = TempDir::new(&format!("adopt-{seed}"));
+            let root = fs::canonicalize(tmp.path()).unwrap().join("scanned");
+            fs::create_dir(&root).unwrap();
+            grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
+            give_each_file_its_own_data(&root);
+            fs::create_dir_all(root.join("app/node_modules/pkg")).unwrap();
+            fs::write(root.join("app/node_modules/pkg/index.js"), vec![b'j'; 5_000]).unwrap();
+            let opts = ScanOptions {
+                path: Some(root.clone()),
+                include_system: false,
+            };
+            let fresh = || scan(&opts, Arc::new(ScanProgress::new()));
+            let (mut earlier, mut carried, mut read) = (fresh(), fresh(), fresh());
+            let mut folded: Vec<PathBuf> = earlier
+                .nodes
+                .iter()
+                .filter(|node| node.is_dir && (node.summarized || node.partial_files))
+                .map(|node| node.path.clone())
+                .collect();
+            folded.push(root.join("app/node_modules/pkg"));
+            assert!(folded.len() > 1, "seed {seed}");
+
+            for path in &folded {
+                if let Some(id) = carried.find(path) {
+                    carried.adopt_listing(id, &earlier);
+                }
+            }
+            assert!(picture(&carried) == picture(&read), "seed {seed}: a folded folder was carried over");
+            for path in &folded {
+                let id = earlier.find_listing(path, expand_summarized_node).expect("folded folder");
+                expand_summarized_node(&mut earlier, id);
+            }
+            for path in &folded {
+                let id = carried.find_listing(path, |tree, id| tree.adopt_listing(id, &earlier));
+                carried.adopt_listing(id.expect("folded folder"), &earlier);
+                let id = read.find(path).expect("folded folder");
+                expand_summarized_node(&mut read, id);
+            }
+
+            for node in &carried.nodes {
+                let sizes: Vec<u64> = node.children.iter().map(|id| carried.node(*id).size).collect();
+                assert!(sizes.is_sorted_by(|a, b| a >= b), "seed {seed}: {}", node.path.display());
+            }
+            let (carried, read) = (picture(&carried), picture(&read));
+            let differing = carried.lines().zip(read.lines()).find(|(a, b)| a != b);
+            assert!(carried == read, "seed {seed}: {differing:#?}");
+        }
+    }
+
+    #[test]
+    fn scan_with_partial_trees_ends_with_the_tree_of_a_plain_scan() {
+        for seed in 1..=8u64 {
+            let tmp = TempDir::new(&format!("live-{seed}"));
+            let root = fs::canonicalize(tmp.path()).unwrap().join("scanned");
+            fs::create_dir(&root).unwrap();
+            grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
+            give_each_file_its_own_data(&root);
+            fs::create_dir_all(root.join("app/node_modules")).unwrap();
+            fs::write(root.join("app/node_modules/dep.js"), vec![b'j'; 5_000]).unwrap();
+            let opts = ScanOptions {
+                path: Some(root.clone()),
+                include_system: false,
+            };
+
+            let plain = scan(&opts, Arc::new(ScanProgress::new()));
+            assert!(!plain.quick_clean.is_empty(), "seed {seed}");
+            let partials = Mutex::new(Vec::new());
+            let show = |tree: DirTree| partials.lock().unwrap().push(tree);
+            let live = LiveUpdates {
+                every: Duration::ZERO,
+                show: &show,
+            };
+            let mut tree = scan_live(&opts, Arc::new(ScanProgress::new()), Some(live));
+            let (with_partials, without) = (picture(&tree), picture(&plain));
+            let differing = with_partials.lines().zip(without.lines()).find(|(a, b)| a != b);
+            assert!(with_partials == without, "seed {seed}: {differing:#?}");
+
+            for partial in partials.into_inner().unwrap() {
+                assert_eq!(partial.node(partial.root).path, root, "seed {seed}");
+                for node in &partial.nodes {
+                    let Some(id) = partial.find(&node.path) else {
+                        continue;
+                    };
+                    assert_eq!(id, node.id, "seed {seed}: {}", node.path.display());
+                    let scanned = tree.find(&node.path).map(|id| tree.node(id));
+                    let scanned = scanned.unwrap_or_else(|| panic!("seed {seed}: {}", node.path.display()));
+                    assert!(node.size <= scanned.size, "seed {seed}: {}", node.path.display());
+                    assert!(node.file_count <= scanned.file_count, "seed {seed}: {}", node.path.display());
+                }
+            }
+
+            for node in &tree.nodes {
+                assert_eq!(tree.find(&node.path), Some(node.id), "seed {seed}: {}", node.path.display());
+            }
+            let folded = tree.nodes.iter().find(|n| n.is_dir && (n.summarized || n.partial_files));
+            if let Some(id) = folded.map(|node| node.id) {
+                expand_summarized_node(&mut tree, id);
+            }
+            let top = tree.node(tree.root).children.clone();
+            let doomed: Vec<NodeId> = top
+                .last()
+                .into_iter()
+                .chain(top.first().and_then(|first| tree.node(*first).children.first()))
+                .copied()
+                .collect();
+            for &id in &doomed {
+                tree.mark_node_deleted(id);
+            }
+            for &id in &doomed {
+                assert_eq!(tree.find(&tree.node(id).path), None);
+            }
+            assert_eq!(tree.find(tmp.path()), None);
         }
     }
 }
