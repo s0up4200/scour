@@ -768,6 +768,12 @@ impl App {
                         true,
                         Duration::from_secs(3),
                     );
+                } else if self.growing {
+                    self.set_flash(
+                        "Already scanning — rescan when this scan ends".to_string(),
+                        true,
+                        Duration::from_secs(3),
+                    );
                 } else {
                     self.start_scan();
                     self.set_flash("Rescanning...".to_string(), false, Duration::from_secs(2));
@@ -2477,6 +2483,27 @@ mod tests {
         land_partial_scan(&mut app, &news, &root);
 
         assert_eq!(paths(&app, app.visible_nodes()), listed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_scan_is_not_restarted_and_keeps_its_marks() {
+        let tmp = crate::testdir::TestDir::new("tui-restart-marks");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let late = root.join("late");
+        std::fs::create_dir(&late).unwrap();
+        std::fs::write(late.join("big.bin"), vec![b'x'; 90_000]).unwrap();
+        std::fs::write(root.join("early.txt"), b"e").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(paths(&app, app.marked.iter().copied()), [late.clone()]);
+
+        press(&mut app, KeyCode::Char('r'));
+
+        assert_eq!(flash_text(&app), "Already scanning — rescan when this scan ends");
+        land_fresh_scan(&mut app, &news, &root);
+        assert_eq!(paths(&app, app.marked.iter().copied()), [late]);
     }
 
     #[cfg(unix)]
