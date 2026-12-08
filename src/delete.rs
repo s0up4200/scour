@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use rustix::fd::OwnedFd;
 #[cfg(unix)]
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fchmod, openat, unlinkat};
+use rustix::fs::{
+    AtFlags, CWD, Dev, FileType, Mode, OFlags, Stat, fchmod, fstat, lstat, openat, stat, statat,
+    unlinkat,
+};
 #[cfg(target_os = "linux")]
 use rustix::fs::{RawDir, fstatfs};
 #[cfg(target_os = "linux")]
@@ -516,6 +519,29 @@ pub fn remove_dir_parallel(path: &Path, progress: &DeleteProgress) -> Result<(),
 
 #[cfg(unix)]
 fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), String> {
+    let filesystem = stat(holder_of(path)).map_err(|e| e.to_string())?.st_dev;
+    remove_dir_on(path, filesystem, progress)
+}
+
+#[cfg(unix)]
+fn holder_of(path: &Path) -> PathBuf {
+    match (path.file_name(), path.parent()) {
+        (None, _) => path.join(".."),
+        (Some(_), Some(holder)) if !holder.as_os_str().is_empty() => holder.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+#[cfg(unix)]
+fn stays_on(filesystem: Dev, found: rustix::io::Result<Stat>, name: &str) -> Result<(), String> {
+    if found.map_err(|e| e.to_string())?.st_dev == filesystem {
+        return Ok(());
+    }
+    Err(format!("{name} is on another filesystem and was left in place"))
+}
+
+#[cfg(unix)]
+fn remove_dir_on(path: &Path, filesystem: Dev, progress: &DeleteProgress) -> Result<(), String> {
     if progress.is_cancelled() {
         return Err("cancelled".to_string());
     }
@@ -528,6 +554,7 @@ fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), Stri
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(()),
         Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+            stays_on(filesystem, lstat(path), "it")?;
             let _ = rustix::fs::chmodat(CWD, path, Mode::RWXU, AtFlags::empty());
             openat(
                 CWD,
@@ -539,7 +566,8 @@ fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), Stri
         }
         Err(err) => return Err(err.to_string()),
     };
-    unlink_dir_fd(dir_fd, progress)?;
+    stays_on(filesystem, fstat(&dir_fd), "it")?;
+    unlink_dir_fd(dir_fd, filesystem, progress)?;
     if progress.is_cancelled() {
         return Err("cancelled".to_string());
     }
@@ -551,7 +579,7 @@ fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), Stri
 }
 
 #[cfg(unix)]
-fn unlink_dir_fd(dir_fd: OwnedFd, progress: &DeleteProgress) -> Result<(), String> {
+fn unlink_dir_fd(dir_fd: OwnedFd, filesystem: Dev, progress: &DeleteProgress) -> Result<(), String> {
     if progress.is_cancelled() {
         return Err("cancelled".to_string());
     }
@@ -672,6 +700,8 @@ fn unlink_dir_fd(dir_fd: OwnedFd, progress: &DeleteProgress) -> Result<(), Strin
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+                let found = statat(&dir_fd, cname, AtFlags::SYMLINK_NOFOLLOW);
+                stays_on(filesystem, found, &cname.to_string_lossy())?;
                 let _ = rustix::fs::chmodat(&dir_fd, cname, Mode::RWXU, AtFlags::empty());
                 openat(
                     &dir_fd,
@@ -683,7 +713,8 @@ fn unlink_dir_fd(dir_fd: OwnedFd, progress: &DeleteProgress) -> Result<(), Strin
             }
             Err(err) => return Err(err.to_string()),
         };
-        unlink_dir_fd(child_fd, progress)?;
+        stays_on(filesystem, fstat(&child_fd), &cname.to_string_lossy())?;
+        unlink_dir_fd(child_fd, filesystem, progress)?;
         if progress.is_cancelled() {
             return Err("cancelled".to_string());
         }
@@ -792,5 +823,96 @@ fn remove_dir_in_pool(path: &Path, progress: &DeleteProgress) -> Result<(), Stri
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn folder_with_subfolders(tmp: &TestDir) -> PathBuf {
+        let folder = tmp.path().join("folder");
+        fs::create_dir_all(folder.join("sub/deeper")).unwrap();
+        fs::write(folder.join("top.bin"), b"t").unwrap();
+        fs::write(folder.join("sub/kept.txt"), b"k").unwrap();
+        fs::write(folder.join("sub/deeper/kept.txt"), b"k").unwrap();
+        folder
+    }
+
+    fn lock(folder: &Path) {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    fn is_locked(folder: &Path) -> bool {
+        fs::symlink_metadata(folder).unwrap().permissions().mode() & 0o777 == 0
+    }
+
+    fn opened(folder: &Path) -> OwnedFd {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        openat(CWD, folder, flags, Mode::empty()).unwrap()
+    }
+
+    #[test]
+    fn delete_leaves_a_subfolder_on_another_filesystem_in_place() {
+        let tmp = TestDir::new("delete-other-filesystem");
+        let folder = folder_with_subfolders(&tmp);
+        let elsewhere = stat(&folder).unwrap().st_dev + 1;
+        let progress = DeleteProgress::new(1);
+
+        let left = unlink_dir_fd(opened(&folder), elsewhere, &progress);
+
+        assert_eq!(left, Err("sub is on another filesystem and was left in place".to_string()));
+        assert!(!folder.join("top.bin").exists());
+        assert!(folder.join("sub/kept.txt").exists() && folder.join("sub/deeper/kept.txt").exists());
+
+        assert_eq!(remove_dir_in_pool(&folder, &progress), Ok(()));
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn delete_leaves_an_item_on_another_filesystem_than_its_folder_in_place() {
+        let tmp = TestDir::new("delete-mount-point");
+        let folder = folder_with_subfolders(&tmp);
+        let elsewhere = stat(&folder).unwrap().st_dev + 1;
+
+        let left = remove_dir_on(&folder, elsewhere, &DeleteProgress::new(1));
+
+        assert_eq!(left, Err("it is on another filesystem and was left in place".to_string()));
+        assert!(folder.join("top.bin").exists() && folder.join("sub/deeper/kept.txt").exists());
+    }
+
+    #[test]
+    fn delete_keeps_the_permissions_of_a_folder_on_another_filesystem() {
+        let tmp = TestDir::new("delete-locked-other-filesystem");
+        let folder = folder_with_subfolders(&tmp);
+        let sub = folder.join("sub");
+        let elsewhere = stat(&folder).unwrap().st_dev + 1;
+        let progress = DeleteProgress::new(1);
+        lock(&sub);
+
+        let left = unlink_dir_fd(opened(&folder), elsewhere, &progress);
+
+        assert_eq!(left, Err("sub is on another filesystem and was left in place".to_string()));
+        assert!(is_locked(&sub));
+
+        lock(&folder);
+
+        let left = remove_dir_on(&folder, elsewhere, &progress);
+
+        assert_eq!(left, Err("it is on another filesystem and was left in place".to_string()));
+        assert!(is_locked(&folder));
+
+        assert_eq!(remove_dir_in_pool(&folder, &progress), Ok(()));
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_folder_named_by_dots_is_held_by_the_folder_above_it() {
+        assert_eq!(holder_of(Path::new("held/folder")), Path::new("held"));
+        assert_eq!(holder_of(Path::new("folder")), Path::new("."));
+        assert_eq!(holder_of(Path::new(".")), Path::new("./.."));
+        assert_eq!(holder_of(Path::new("folder/..")), Path::new("folder/../.."));
     }
 }

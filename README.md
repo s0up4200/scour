@@ -26,6 +26,7 @@ The interface supports these actions:
 - `scour` permanently deletes LLM leftovers, caches, Trash contents, and build junk so free disk space returns right away.
 - `scour` moves regular files to the system Trash by default so you can recover them.
 - `scour` locks system directories, SSH keys, GPG keys, keyrings, browser profiles, and agent credentials. It refuses to delete them even if you press a direct delete key.
+- On Linux and macOS, `scour` stays on one filesystem. A scan does not count a disk, a network share, or a btrfs subvolume inside the scanned folder, and a permanent delete leaves it in place.
 
 Do not press `Shift+Delete` or `Alt+Shift+D` on files that you want to keep. Those keys permanently delete regular files without moving them to the Trash.
 
