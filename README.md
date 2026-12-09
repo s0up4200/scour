@@ -12,6 +12,7 @@
 The interface supports these actions:
 
 - Mark items for batch deletion, review the total size, and delete them together.
+- Mark everything in the current list that has not changed in a number of days with `o`, where the age of a folder is the age of its newest file. If a running scan finds a newer file in a marked folder, `scour` removes that mark.
 - Delete the selected item right away with a modifier key.
 - Jump straight to the culprit inside a large folder with `g`. A culprit is the deepest child that holds more than half of the parent size.
 - Filter by category or reclaimable verdict, sort by size, age, or name, and search by name.
@@ -97,6 +98,7 @@ These keys control the interactive terminal view. Press `?` inside `scour` at an
 | `Space` | Toggle mark on the current item and move down |
 | `m` | Toggle mark on the current item in place |
 | `M` | Mark visible caches and build junk (skips agent sessions and worktrees) |
+| `o` | Mark visible items that have not changed in a number of days, such as `30`, `2w`, `3mo`, or `1y` |
 | `u` | Clear all marks |
 | `x` | Review marked items and confirm deletion |
 | `D` or `Alt+d` | Delete the current item right away |

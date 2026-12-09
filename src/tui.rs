@@ -17,7 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,6 +106,43 @@ enum Overlay {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Plain,
+    UntouchedSince(i64),
+}
+
+impl Mark {
+    fn still_holds(self, mtime_secs: i64) -> bool {
+        match self {
+            Mark::Plain => true,
+            Mark::UntouchedSince(cutoff) => mtime_secs <= cutoff,
+        }
+    }
+}
+
+const DAY_SECS: i64 = 86_400;
+
+fn parse_age_days(input: &str) -> Option<i64> {
+    let input = input.trim().to_ascii_lowercase();
+    let digits = input.find(|c: char| !c.is_ascii_digit()).unwrap_or(input.len());
+    let (number, unit) = input.split_at(digits);
+    let days_per_unit = match unit.trim() {
+        "" | "d" => 1,
+        "w" => 7,
+        "mo" => 30,
+        "y" => 365,
+        _ => return None,
+    };
+    let days = number.parse::<i64>().ok()?.checked_mul(days_per_unit)?;
+    (1..=100 * 365).contains(&days).then_some(days)
+}
+
+struct AgeMatches {
+    cutoff: i64,
+    ids: Vec<NodeId>,
+}
+
 #[derive(Debug, Clone)]
 struct FlashMessage {
     text: String,
@@ -126,7 +163,7 @@ struct ActiveScan {
 struct Place {
     folders: Vec<PathBuf>,
     selected: Option<PathBuf>,
-    marked: Vec<(PathBuf, bool)>,
+    marked: Vec<(PathBuf, bool, Mark)>,
 }
 
 struct ActiveDelete {
@@ -160,11 +197,14 @@ struct App {
     nav_stack: Vec<NodeId>,
     item_state: ListState,
     cat_state: ListState,
-    marked: HashSet<NodeId>,
+    marked: HashMap<NodeId, Mark>,
+    changed_since_marked: usize,
     filter: FilterMode,
     sort: SortMode,
     search_active: bool,
     search_query: String,
+    age_input: Option<String>,
+    last_age_input: String,
     overlay: Overlay,
     flash: Option<FlashMessage>,
     tick: usize,
@@ -201,11 +241,14 @@ impl App {
             nav_stack: Vec::new(),
             item_state,
             cat_state,
-            marked: HashSet::new(),
+            marked: HashMap::new(),
+            changed_since_marked: 0,
             filter: FilterMode::All,
             sort: SortMode::Size,
             search_active: false,
             search_query: String::new(),
+            age_input: None,
+            last_age_input: "30d".to_string(),
             overlay: Overlay::None,
             flash: None,
             tick: 0,
@@ -256,9 +299,13 @@ impl App {
                     0 => String::new(),
                     marks => format!(" · {marks} marked item(s) no longer exist"),
                 };
+                let changed = match std::mem::take(&mut self.changed_since_marked) {
+                    0 => String::new(),
+                    marks => format!(" · unmarked {marks} item(s) changed since marking"),
+                };
                 self.set_flash(
                     format!(
-                        "Scanned {} files in {}{gone}",
+                        "Scanned {} files in {}{gone}{changed}",
                         format::count(count),
                         format::duration(elapsed)
                     ),
@@ -311,7 +358,11 @@ impl App {
         Some(Place {
             folders: self.nav_stack.iter().map(path).collect(),
             selected: self.selected_node(&visible).as_ref().map(path),
-            marked: self.marked.iter().map(|id| (path(id), tree.node(*id).is_dir)).collect(),
+            marked: self
+                .marked
+                .iter()
+                .map(|(id, &mark)| (path(id), tree.node(*id).is_dir, mark))
+                .collect(),
         })
     }
 
@@ -337,15 +388,16 @@ impl App {
         if tree.single_path_mode && self.nav_stack.is_empty() && !place.folders.is_empty() {
             self.nav_stack.push(tree.root);
         }
-        self.marked = place
-            .marked
-            .iter()
-            .filter_map(|(path, is_dir)| {
-                tree.find_listing(path, list)
-                    .filter(|&id| tree.node(id).is_dir == *is_dir)
-            })
-            .collect();
-        let gone = place.marked.len() - self.marked.len();
+        let mut gone = 0;
+        for (path, is_dir, mark) in &place.marked {
+            match tree.find_listing(path, list).filter(|&id| tree.node(id).is_dir == *is_dir) {
+                None => gone += 1,
+                Some(id) if mark.still_holds(tree.node(id).mtime_secs) => {
+                    self.marked.insert(id, *mark);
+                }
+                Some(_) => self.changed_since_marked += 1,
+            }
+        }
 
         let visible = self.visible_nodes();
         let selected = self.tree.as_ref().zip(place.selected).and_then(|(tree, path)| {
@@ -650,7 +702,7 @@ impl App {
         };
         let ids: Vec<NodeId> = self
             .marked
-            .iter()
+            .keys()
             .copied()
             .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
             .collect();
@@ -708,6 +760,11 @@ impl App {
 
         if self.search_active {
             self.handle_search_key(key);
+            return;
+        }
+
+        if self.age_input.is_some() {
+            self.handle_age_key(key);
             return;
         }
 
@@ -820,6 +877,10 @@ impl App {
             KeyCode::Char(' ') => self.toggle_mark_current(true),
             KeyCode::Char('m') => self.toggle_mark_current(false),
             KeyCode::Char('M') => self.mark_all_visible_reclaimable(),
+            KeyCode::Char('o') => {
+                self.age_input = Some(self.last_age_input.clone());
+                self.focus = FocusPane::Items;
+            }
             KeyCode::Char('u') => {
                 let n = self.marked.len();
                 self.marked.clear();
@@ -856,6 +917,57 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_age_key(&mut self, key: KeyEvent) {
+        let Some(input) = self.age_input.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.age_input = None,
+            KeyCode::Enter => {
+                if let Some(days) = parse_age_days(input) {
+                    self.last_age_input = std::mem::take(input);
+                    self.age_input = None;
+                    self.mark_untouched(days);
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if input.len() < 8 => input.push(c),
+            _ => {}
+        }
+    }
+
+    fn age_matches(&self, days: i64) -> AgeMatches {
+        let Some(tree) = &self.tree else {
+            return AgeMatches { cutoff: 0, ids: Vec::new() };
+        };
+        let cutoff = tree.now_secs - days * DAY_SECS;
+        let mut ids = self.visible_nodes();
+        ids.retain(|&id| {
+            let n = tree.node(id);
+            n.verdict.is_deletable() && n.mtime_secs > 0 && n.mtime_secs <= cutoff
+        });
+        AgeMatches { cutoff, ids }
+    }
+
+    fn mark_untouched(&mut self, days: i64) {
+        let AgeMatches { cutoff, ids } = self.age_matches(days);
+        let mut added = 0usize;
+        for id in &ids {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.marked.entry(*id) {
+                entry.insert(Mark::UntouchedSince(cutoff));
+                added += 1;
+            }
+        }
+        let msg = if ids.is_empty() {
+            format!("Nothing here is untouched for {days}+ days")
+        } else {
+            format!("Marked {added} item(s) untouched for {days}+ days · press [x] to review & delete")
+        };
+        self.set_flash(msg, false, Duration::from_secs(3));
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent, targets: Vec<NodeId>, mode: DeleteMode) {
@@ -1012,8 +1124,8 @@ impl App {
             );
             return;
         }
-        if !self.marked.remove(&id) {
-            self.marked.insert(id);
+        if self.marked.remove(&id).is_none() {
+            self.marked.insert(id, Mark::Plain);
         }
         if advance && let Some(curr) = self.item_state.selected() && curr + 1 < visible.len() {
             self.item_state.select(Some(curr + 1));
@@ -1034,7 +1146,7 @@ impl App {
         for id in visible {
             let n = tree.node(id);
             if is_bulk_mark_safe(&n.path, n.verdict, &xdg) {
-                if self.marked.insert(id) {
+                if self.marked.insert(id, Mark::Plain).is_none() {
                     added += 1;
                 }
             } else if n.verdict == Verdict::Llm && n.verdict.is_deletable() {
@@ -1060,7 +1172,7 @@ impl App {
         };
         let ids: Vec<NodeId> = self
             .marked
-            .iter()
+            .keys()
             .copied()
             .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
             .collect();
@@ -1725,7 +1837,7 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) 
             .iter()
             .map(|&id| {
                 let n = tree.node(id);
-                let is_marked = app.marked.contains(&id);
+                let is_marked = app.marked.contains_key(&id);
                 let mark_span = if !n.verdict.is_deletable() {
                     Span::styled("  · ", Style::default().fg(t.fg_muted))
                 } else if is_marked {
@@ -2060,6 +2172,30 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    if let Some(input) = &app.age_input {
+        let preview = match parse_age_days(input) {
+            Some(days) => {
+                let ids = app.age_matches(days).ids;
+                let bytes: u64 = app.tree.as_ref().map_or(0, |tree| {
+                    collapse_nested(tree, &ids).iter().map(|&id| tree.node(id).size).sum()
+                });
+                Span::styled(
+                    format!("   {} item(s) · {}", ids.len(), format::bytes(bytes)),
+                    Style::default().fg(t.fg),
+                )
+            }
+            None => Span::styled("   type days, like 30, 2w, 3mo or 1y", Style::default().fg(t.yellow)),
+        };
+        let p = Paragraph::new(Line::from(vec![
+            Span::styled(" o ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" Mark items untouched for at least: {input}_"), Style::default().fg(t.fg)),
+            preview,
+            Span::styled("   [Enter] mark  [Esc] cancel", Style::default().fg(t.fg_muted)),
+        ]));
+        frame.render_widget(p, area);
+        return;
+    }
+
     if let Some(active) = &app.deleting {
         const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spin = SPINNER[app.tick % SPINNER.len()];
@@ -2110,6 +2246,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(" mark ", label),
             Span::styled("[M]", Style::default().fg(t.accent)),
             Span::styled(" mark reclaimable ", label),
+            Span::styled("[o]", Style::default().fg(t.accent)),
+            Span::styled(" mark by age ", label),
             Span::styled("[x]", Style::default().fg(t.accent)),
             Span::styled(" delete marked ", label),
             Span::styled("[D/Alt+d]", Style::default().fg(t.bright_red)),
@@ -2224,6 +2362,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Space             Toggle mark & move down"),
         Line::from("  m                 Toggle mark in place"),
         Line::from("  M (Shift+m)       Mark visible caches & junk (skips agent sessions/worktrees)"),
+        Line::from("  o                 Mark visible items untouched for N days (30, 2w, 3mo, 1y)"),
         Line::from("  u                 Clear all marks"),
         Line::from("  x                 Review & delete all marked items"),
         Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (non-blocking)"),
@@ -2236,7 +2375,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from(""),
         Line::from(Span::styled(" Press Esc, Enter, or ? to close", Style::default().fg(t.fg_muted))),
     ];
-    let modal = centered_rect(78, 22, area);
+    let modal = centered_rect(78, lines.len() as u16 + 2, area);
     frame.render_widget(Clear, modal);
     let p = Paragraph::new(lines).style(t.modal_style()).block(
         Block::default()
@@ -2465,7 +2604,7 @@ mod tests {
         assert!(app.deleting.is_none());
         assert_eq!(flash_text(&app), "Still scanning (99%) — deleting unlocks when the scan ends");
         press(&mut app, KeyCode::Char('m'));
-        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("node_modules")]);
         app.flash = None;
         press(&mut app, KeyCode::Char('x'));
         assert!(matches!(app.overlay, Overlay::None));
@@ -2475,7 +2614,7 @@ mod tests {
         assert!(app.scanning.is_none());
         let shown = screen(&mut app);
         assert!(!shown.contains("SCANNING") && !shown.contains("notes.txt"), "{shown}");
-        assert_eq!(paths(&app, app.marked.iter().copied()), [root.join("node_modules")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("node_modules")]);
         press(&mut app, KeyCode::Char('x'));
         assert!(matches!(app.overlay, Overlay::ConfirmBatch { .. }));
     }
@@ -2588,17 +2727,17 @@ mod tests {
             press(&mut app, key);
         }
         let marked = [modules.join("dep.js"), modules.join("pkg")];
-        assert_eq!(paths(&app, app.marked.iter().copied()), marked);
+        assert_eq!(paths(&app, app.marked.keys().copied()), marked);
 
         std::fs::remove_file(modules.join("dep.js")).unwrap();
         land_partial_scan(&mut app, &news, &root);
 
-        assert_eq!(paths(&app, app.marked.iter().copied()), marked);
+        assert_eq!(paths(&app, app.marked.keys().copied()), marked);
         assert_eq!(flash_text(&app), "");
 
         land_fresh_scan(&mut app, &news, &root);
 
-        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [modules.join("pkg")]);
         assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
     }
 
@@ -2637,13 +2776,13 @@ mod tests {
         let (mut app, news) = app_awaiting_news(&root, true);
         land_partial_scan(&mut app, &news, &root);
         press(&mut app, KeyCode::Char('m'));
-        assert_eq!(paths(&app, app.marked.iter().copied()), [late.as_path()]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [late.as_path()]);
 
         press(&mut app, KeyCode::Char('r'));
 
         assert_eq!(flash_text(&app), "Already scanning — rescan when this scan ends");
         land_fresh_scan(&mut app, &news, &root);
-        assert_eq!(paths(&app, app.marked.iter().copied()), [late]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [late]);
     }
 
     #[cfg(unix)]
@@ -2792,7 +2931,7 @@ mod tests {
             press(&mut app, key);
         }
         assert_eq!(selected(&app), [src.join("b.txt")]);
-        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt"), src.join("d.txt")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [src.join("c.txt"), src.join("d.txt")]);
 
         std::fs::write(src.join("b.txt"), vec![b'x'; 60_000]).unwrap();
         std::fs::remove_file(src.join("d.txt")).unwrap();
@@ -2806,7 +2945,7 @@ mod tests {
         assert_eq!(open_folders, [root.clone(), root.join("proj"), src.clone()]);
         assert_eq!(app.item_state.selected(), Some(0));
         assert_eq!(selected(&app), [src.join("b.txt")]);
-        assert_eq!(paths(&app, app.marked.iter().copied()), [src.join("c.txt")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [src.join("c.txt")]);
         assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
 
         std::fs::remove_dir_all(&src).unwrap();
@@ -2858,13 +2997,13 @@ mod tests {
             press(&mut app, key);
         }
         assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
-        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("dep.js"), modules.join("pkg")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [modules.join("dep.js"), modules.join("pkg")]);
 
         std::fs::remove_file(modules.join("dep.js")).unwrap();
         let news = expect_news(&mut app);
         land_fresh_scan(&mut app, &news, &root);
 
-        assert_eq!(paths(&app, app.marked.iter().copied()), [modules.join("pkg")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [modules.join("pkg")]);
         assert!(flash_text(&app).ends_with(" · 1 marked item(s) no longer exist"), "{}", flash_text(&app));
     }
 
@@ -2889,12 +3028,12 @@ mod tests {
             press(&mut app, key);
         }
         assert_eq!(paths(&app, app.nav_stack.iter().copied()), [root.as_path()]);
-        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [work.join("cache")]);
 
         let news = expect_news(&mut app);
         land_fresh_scan(&mut app, &news, &root);
 
-        assert_eq!(paths(&app, app.marked.iter().copied()), [work.join("cache")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [work.join("cache")]);
         assert!(partial(&app));
     }
 
@@ -3054,7 +3193,7 @@ mod tests {
         std::fs::write(root.join("other.txt"), b"o").unwrap();
         let mut app = app_showing(&root);
         press(&mut app, KeyCode::Char('m'));
-        assert_eq!(paths(&app, app.marked.iter().copied()), std::slice::from_ref(&thing));
+        assert_eq!(paths(&app, app.marked.keys().copied()), std::slice::from_ref(&thing));
 
         std::fs::remove_file(&thing).unwrap();
         std::fs::create_dir(&thing).unwrap();
@@ -3081,5 +3220,97 @@ mod tests {
 
         assert!(app.scanning.is_none());
         assert!(!app.growing);
+    }
+
+    #[test]
+    fn age_input_reads_days_weeks_months_and_years() {
+        for (input, days) in [("30", Some(30)), ("30d", Some(30)), (" 7D ", Some(7)), ("2w", Some(14)), ("3mo", Some(90)), ("1y", Some(365))] {
+            assert_eq!(parse_age_days(input), days, "{input:?}");
+        }
+        for input in ["", "0", "d", "1m", "-3", "3 weeks", "99999999999999999999", "101y"] {
+            assert_eq!(parse_age_days(input), None, "{input:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn untouched_for(path: &std::path::Path, days: u64) {
+        let when = std::time::SystemTime::now() - Duration::from_secs(days * 86_400 + 3_600);
+        std::fs::File::open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn type_age(app: &mut App, input: &str) {
+        press(app, KeyCode::Char('o'));
+        for _ in 0..app.age_input.as_ref().map_or(0, String::len) {
+            press(app, KeyCode::Backspace);
+        }
+        for c in input.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_marks_the_visible_items_untouched_for_the_days_typed() {
+        let tmp = crate::testdir::TestDir::new("tui-age-mark");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["stale", "mixed"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        for (file, days) in [("old.bin", 40), ("new.bin", 0), ("stale/a.bin", 40), ("mixed/old.bin", 40), ("mixed/new.bin", 0)] {
+            std::fs::write(root.join(file), vec![b'x'; 9_000]).unwrap();
+            untouched_for(&root.join(file), days);
+        }
+        for dir in ["stale", "mixed"] {
+            untouched_for(&root.join(dir), 40);
+        }
+        let mut app = app_showing(&root);
+
+        type_age(&mut app, "5 weeks");
+        assert!(screen(&mut app).contains("at least: 5 weeks_   type days, like 30, 2w, 3mo or 1y"));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.age_input.is_some() && app.marked.is_empty());
+
+        type_age(&mut app, "30");
+        assert!(screen(&mut app).contains("Mark items untouched for at least: 30_   2 item(s) · "));
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.age_input.is_none());
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("old.bin"), root.join("stale")]);
+        assert_eq!(flash_text(&app), "Marked 2 item(s) untouched for 30+ days · press [x] to review & delete");
+        type_age(&mut app, "");
+        assert!(screen(&mut app).contains("at least: _"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.age_input.as_deref(), Some("30"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_unmarks_an_age_mark_whose_folder_changed_but_keeps_a_hand_mark() {
+        let tmp = crate::testdir::TestDir::new("tui-age-recheck");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for (dir, bytes) in [("keep", 90_000), ("stale", 9_000)] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            let file = root.join(dir).join("a.bin");
+            std::fs::write(&file, vec![b'x'; bytes]).unwrap();
+            untouched_for(&file, 40);
+            untouched_for(&root.join(dir), 40);
+        }
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Char('m'));
+        type_age(&mut app, "30");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("keep"), root.join("stale")]);
+
+        for dir in ["keep", "stale"] {
+            std::fs::write(root.join(dir).join("new.bin"), b"n").unwrap();
+        }
+        land_partial_scan(&mut app, &news, &root);
+        land_fresh_scan(&mut app, &news, &root);
+
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("keep")]);
+        assert!(flash_text(&app).ends_with(" · unmarked 1 item(s) changed since marking"), "{}", flash_text(&app));
     }
 }
