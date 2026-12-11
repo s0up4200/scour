@@ -1139,3 +1139,56 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
         assert!(Preferences::load(&config, &home).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn scan_changes_reconcile_growth_removal_and_dry_runs_without_advancing_on_errors() {
+    use scour::changes::compare;
+    let tmp = TempDir::new("changes");
+    let root = tmp.path().join("projects");
+    let state = tmp.path().join("state");
+    for name in ["repo", "gone", ".cache/clang", ".t3/worktrees"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), vec![1; 8192]).unwrap();
+    }
+    let opts = ScanOptions { path: Some(root.clone()), include_system: false };
+    let first = compare(&opts, &state, false, 20).unwrap();
+    assert!(first.previous.is_none());
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    fs::write(root.join(".cache/clang/file"), vec![1; 131072]).unwrap();
+    fs::write(root.join("repo/new"), vec![1; 32768]).unwrap();
+    let preview = compare(&opts, &state, true, 1).unwrap();
+    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(preview.changes[0].path, Path::new(".cache/clang"));
+    let next = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(next.delta_bytes, preview.delta_bytes);
+    assert_eq!(next.changes.len(), 3);
+    assert_eq!(next.changes.iter().map(|c| c.delta_bytes).sum::<i128>(), next.delta_bytes);
+    assert!(next.changes.iter().any(|c| c.path == Path::new("gone") && c.delta_bytes < 0));
+    assert!(compare(&opts, &state, false, 20).unwrap().changes.is_empty());
+    let file = fs::read_dir(&state).unwrap().flatten().map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|x| x == "json")).unwrap();
+    fs::write(&file, b"{").unwrap();
+    assert!(compare(&opts, &state, false, 20).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"{");
+}
+
+#[test]
+fn scan_changes_total_matches_disk_usage_delta_over_many_snapshots() {
+    use scour::changes::compare;
+    let tmp = TempDir::new("change-series");
+    let root = tmp.path();
+    let state = root.join(".local/state/scour");
+    let opts = ScanOptions { path: Some(root.into()), include_system: false };
+    let mut previous = 0i128;
+    compare(&opts, &state, false, 20).unwrap();
+    for i in 1..=32 {
+        let dir = root.join(format!(".cache/{}", i % 7));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![1; ((i * 13) % 17) * 4096]).unwrap();
+        let tree = scan_path(root);
+        let now = i128::from(tree.node(tree.find(&root.join(".cache")).unwrap()).size);
+        let report = compare(&opts, &state, false, i % 3).unwrap();
+        assert_eq!(report.delta_bytes, now - previous, "step {i}");
+        previous = now;
+    }
+}

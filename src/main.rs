@@ -29,6 +29,9 @@ struct Cli {
     #[arg(short = 'n', long = "dry-run", help = "Simulate deletions without touching disk")]
     dry_run: bool,
 
+    #[arg(long, conflicts_with_all = ["llm", "caches"], help = "Compare with the last --changes scan and save this one unless --dry-run")]
+    changes: bool,
+
     #[arg(long = "llm", help = "Focus on LLM & agent leftovers")]
     llm: bool,
 
@@ -63,6 +66,33 @@ fn main() -> ExitCode {
         path: cli.path,
         include_system: !cli.no_system,
     };
+
+    if cli.changes {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| scour::disk::XdgDirs::detect().home.join(".local/state"))
+            .join("scour");
+        let output = scour::changes::compare(&scan_opts, &state, cli.dry_run, cli.top)
+            .and_then(|report| {
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&report)?)
+                } else {
+                    Ok(report.plain())
+                }
+            });
+        return match output {
+            Ok(text) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout(), "{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("scour: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if cli.json || cli.plain || !std::io::stdout().is_terminal() {
         let progress = Arc::new(ScanProgress::new());
