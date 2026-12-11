@@ -1,6 +1,6 @@
 use crate::classify::{
     Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
-    is_protected,
+    is_bulk_mark_safe,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
@@ -714,7 +714,7 @@ fn collect_quick_clean_rec(
     if depth > 0
         && node.verdict.is_reclaimable()
         && !containers.holds(nodes, node)
-        && !is_protected(&node.path, xdg)
+        && is_bulk_mark_safe(&node.path, node.verdict, xdg)
     {
         out.push(id);
         return;

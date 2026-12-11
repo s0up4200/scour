@@ -1,7 +1,7 @@
 use crate::classify::{is_bulk_mark_safe, is_whole_unit};
 use crate::disk::XdgDirs;
 use crate::delete::{
-    DeleteBatchOutcome, DeleteMode, DeleteProgress, DeleteSummary, EffectiveAction,
+    DeleteBatchOutcome, DeleteMode, DeletePlan, DeleteProgress, DeleteSummary, EffectiveAction,
     apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
 };
 use crate::format::{self, shorten_home};
@@ -15,7 +15,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -101,8 +101,10 @@ enum Overlay {
     None,
     Help,
     ConfirmBatch {
-        targets: Vec<NodeId>,
-        mode: DeleteMode,
+        plan: DeletePlan,
+        smart: HashMap<NodeId, EffectiveAction>,
+        excluded: HashSet<NodeId>,
+        cursor: usize,
     },
 }
 
@@ -116,7 +118,7 @@ impl Mark {
     fn still_holds(self, mtime_secs: i64) -> bool {
         match self {
             Mark::Plain => true,
-            Mark::UntouchedSince(cutoff) => mtime_secs <= cutoff,
+            Mark::UntouchedSince(cutoff) => mtime_secs > 0 && mtime_secs <= cutoff,
         }
     }
 }
@@ -171,12 +173,10 @@ struct ActiveDelete {
     rx: Receiver<DeleteBatchOutcome>,
     single_name: Option<String>,
     targets: Vec<NodeId>,
-    planned_ids: Vec<NodeId>,
 }
 
 struct QueuedDelete {
-    targets: Vec<NodeId>,
-    mode: DeleteMode,
+    plan: DeletePlan,
     single_name: Option<String>,
 }
 
@@ -443,9 +443,6 @@ impl App {
         if let Some(outcome) = finished {
             let active = self.deleting.take();
             if let Some(a) = &active {
-                for id in &a.planned_ids {
-                    self.in_flight_delete.remove(id);
-                }
                 for id in &a.targets {
                     self.in_flight_delete.remove(id);
                 }
@@ -479,7 +476,7 @@ impl App {
                 while self.deleting.is_none()
                     && let Some(next) = self.delete_queue.pop_front()
                 {
-                    let _ = self.launch_delete_batch(next.targets, next.mode, next.single_name);
+                    self.launch_delete_batch(next);
                 }
                 if self.deleting.is_none() && self.quit_after_delete {
                     self.should_quit = true;
@@ -505,95 +502,32 @@ impl App {
         false
     }
 
-    fn start_delete(&mut self, targets: Vec<NodeId>, mode: DeleteMode, single_name: Option<String>) {
-        if self.deletes_wait_for_scan() {
+    fn start_delete(&mut self, plan: DeletePlan, single_name: Option<String>) {
+        if plan.items.is_empty() || self.deletes_wait_for_scan() {
             return;
         }
-        let filtered: Vec<NodeId> = {
-            let Some(tree) = &self.tree else {
-                return;
-            };
-            targets
-                .into_iter()
-                .filter(|&id| !self.is_in_flight(tree, id))
-                .collect()
-        };
-        if filtered.is_empty() {
-            return;
+        let count = plan.items.len();
+        for item in &plan.items {
+            self.in_flight_delete.insert(item.id);
+            self.marked.remove(&item.id);
         }
+        let batch = QueuedDelete { plan, single_name };
         if self.deleting.is_some() {
-            let Some(tree) = &self.tree else {
-                return;
-            };
-            let plan = plan_delete(tree, &filtered, mode, self.opts.dry_run);
-            if plan.items.is_empty() {
-                let summary = DeleteSummary {
-                    protected_skipped: plan.protected_skipped,
-                    dry_run: self.opts.dry_run,
-                    ..Default::default()
-                };
-                self.apply_delete_feedback(&summary, single_name.as_deref());
-                return;
-            }
-            let queued_count = plan.items.len();
-            for item in &plan.items {
-                self.in_flight_delete.insert(item.id);
-                self.marked.remove(&item.id);
-            }
-            for &id in &filtered {
-                self.in_flight_delete.insert(id);
-                self.marked.remove(&id);
-            }
-            self.delete_queue.push_back(QueuedDelete {
-                targets: filtered,
-                mode,
-                single_name,
-            });
-            let len = self.visible_nodes().len();
-            self.clamp_item_selection(len);
+            self.delete_queue.push_back(batch);
             self.set_flash(
-                format!("Queued {queued_count} item(s) for background cleanup"),
+                format!("Queued {count} item(s) for background cleanup"),
                 false,
                 Duration::from_secs(2),
             );
-            return;
+        } else {
+            self.launch_delete_batch(batch);
         }
-        let _ = self.launch_delete_batch(filtered, mode, single_name);
+        self.clamp_item_selection(self.visible_nodes().len());
     }
 
-    fn launch_delete_batch(
-        &mut self,
-        targets: Vec<NodeId>,
-        mode: DeleteMode,
-        single_name: Option<String>,
-    ) -> bool {
-        let Some(tree) = &self.tree else {
-            return false;
-        };
-        let plan = plan_delete(tree, &targets, mode, self.opts.dry_run);
-        if plan.items.is_empty() {
-            for id in &targets {
-                self.in_flight_delete.remove(id);
-            }
-            let summary = DeleteSummary {
-                protected_skipped: plan.protected_skipped,
-                dry_run: self.opts.dry_run,
-                ..Default::default()
-            };
-            self.apply_delete_feedback(&summary, single_name.as_deref());
-            return false;
-        }
-
-        let planned_ids: Vec<NodeId> = plan.items.iter().map(|i| i.id).collect();
-        for &id in &planned_ids {
-            self.in_flight_delete.insert(id);
-            self.marked.remove(&id);
-        }
-        for &id in &targets {
-            self.in_flight_delete.insert(id);
-            self.marked.remove(&id);
-        }
-
+    fn launch_delete_batch(&mut self, batch: QueuedDelete) {
+        let QueuedDelete { plan, single_name } = batch;
+        let targets = plan.items.iter().map(|item| item.id).collect();
         let progress = Arc::new(DeleteProgress::new(plan.items.len()));
         if let Some(first) = plan.items.first() {
             progress.set_current_target(&first.display_name);
@@ -609,11 +543,7 @@ impl App {
             rx,
             single_name,
             targets,
-            planned_ids,
         });
-        let len = self.visible_nodes().len();
-        self.clamp_item_selection(len);
-        true
     }
 
     fn current_category(&self) -> Category {
@@ -768,15 +698,15 @@ impl App {
             return;
         }
 
-        match self.overlay.clone() {
+        match self.overlay {
             Overlay::Help => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
                     self.overlay = Overlay::None;
                 }
                 return;
             }
-            Overlay::ConfirmBatch { targets, mode } => {
-                self.handle_confirm_key(key, targets, mode);
+            Overlay::ConfirmBatch { .. } => {
+                self.handle_confirm_key(key);
                 return;
             }
             Overlay::None => {}
@@ -945,10 +875,11 @@ impl App {
             return AgeMatches { cutoff: 0, ids: Vec::new() };
         };
         let cutoff = tree.now_secs - days * DAY_SECS;
+        let xdg = XdgDirs::from_home(tree.home_path.clone());
         let mut ids = self.visible_nodes();
         ids.retain(|&id| {
             let n = tree.node(id);
-            n.verdict.is_deletable() && n.mtime_secs > 0 && n.mtime_secs <= cutoff
+            n.mtime_secs > 0 && n.mtime_secs <= cutoff && is_bulk_mark_safe(&n.path, n.verdict, &xdg)
         });
         AgeMatches { cutoff, ids }
     }
@@ -970,32 +901,49 @@ impl App {
         self.set_flash(msg, false, Duration::from_secs(3));
     }
 
-    fn handle_confirm_key(&mut self, key: KeyEvent, targets: Vec<NodeId>, mode: DeleteMode) {
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        let Overlay::ConfirmBatch { plan, smart, excluded, cursor } = &mut self.overlay else {
+            return;
+        };
+        let last = plan.items.len() - 1;
+        let id = plan.items[*cursor].id;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.overlay = Overlay::None;
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => self.overlay = Overlay::None,
+            KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1).min(last),
+            KeyCode::Home => *cursor = 0,
+            KeyCode::End => *cursor = last,
+            KeyCode::PageUp => *cursor = cursor.saturating_sub(10),
+            KeyCode::PageDown => *cursor = (*cursor + 10).min(last),
+            KeyCode::Char(' ') => {
+                if !excluded.remove(&id) {
+                    excluded.insert(id);
+                }
             }
-            KeyCode::Char('p') => {
-                self.overlay = Overlay::ConfirmBatch {
-                    targets,
-                    mode: DeleteMode::Permanent,
+            KeyCode::Char('g') => {
+                plan.items.sort_by_key(|row| (excluded.contains(&row.id), row.action == EffectiveAction::Trash));
+                *cursor = plan.items.iter().position(|row| row.id == id).unwrap();
+            }
+            KeyCode::Char(c @ ('p' | 't' | 'a' | 'P' | 'T' | 'A')) => {
+                let rows = if c.is_ascii_lowercase() {
+                    &mut plan.items[..]
+                } else {
+                    std::slice::from_mut(&mut plan.items[*cursor])
                 };
+                for row in rows {
+                    row.action = match c {
+                        'p' | 'P' => EffectiveAction::Permanent,
+                        't' | 'T' => EffectiveAction::Trash,
+                        _ => smart[&row.id],
+                    };
+                }
             }
-            KeyCode::Char('t') => {
-                self.overlay = Overlay::ConfirmBatch {
-                    targets,
-                    mode: DeleteMode::Trash,
-                };
-            }
-            KeyCode::Char('a') => {
-                self.overlay = Overlay::ConfirmBatch {
-                    targets,
-                    mode: DeleteMode::Smart,
-                };
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                self.overlay = Overlay::None;
-                self.start_delete(targets, mode, None);
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                plan.items.retain(|row| !excluded.contains(&row.id));
+                self.marked.clear();
+                if let Overlay::ConfirmBatch { plan, .. } = std::mem::replace(&mut self.overlay, Overlay::None) {
+                    self.start_delete(plan, None);
+                }
             }
             _ => {}
         }
@@ -1176,8 +1124,8 @@ impl App {
             .copied()
             .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
             .collect();
-        let targets = collapse_nested(tree, &ids);
-        if targets.is_empty() {
+        let plan = plan_delete(tree, &ids, DeleteMode::Smart, self.opts.dry_run);
+        if plan.items.is_empty() {
             self.set_flash(
                 "No items marked — press [Space] or [m] to mark, or [D / Alt+d] to delete immediately".to_string(),
                 false,
@@ -1186,8 +1134,10 @@ impl App {
             return;
         }
         self.overlay = Overlay::ConfirmBatch {
-            targets,
-            mode: DeleteMode::Smart,
+            smart: plan.items.iter().map(|item| (item.id, item.action)).collect(),
+            plan,
+            excluded: HashSet::new(),
+            cursor: 0,
         };
     }
 
@@ -1199,14 +1149,11 @@ impl App {
         let Some(id) = self.selected_node(&visible) else {
             return;
         };
-        let (name, deletable, reason) = match &self.tree {
-            Some(t) => {
-                let n = t.node(id);
-                (n.name.clone(), n.verdict.is_deletable(), n.reason.clone())
-            }
-            None => return,
-        };
-        if !deletable {
+        let Some(tree) = &self.tree else { return };
+        let node = tree.node(id);
+        let name = node.name.clone();
+        if !node.verdict.is_deletable() {
+            let reason = &node.reason;
             self.set_flash(
                 format!("Refused: {name} is protected ({reason})"),
                 true,
@@ -1215,7 +1162,8 @@ impl App {
             return;
         }
 
-        self.start_delete(vec![id], mode, Some(name));
+        let plan = plan_delete(tree, &[id], mode, self.opts.dry_run);
+        self.start_delete(plan, Some(name));
     }
 
     fn apply_delete_feedback(&mut self, summary: &DeleteSummary, single_name: Option<&str>) {
@@ -1249,25 +1197,21 @@ impl App {
             }
             return;
         }
-        let target_label = match single_name {
-            Some(name) => name.to_string(),
-            None => format!("{} item(s)", summary.deleted_count),
-        };
-        let verb = if summary.permanent_count > 0 && summary.trashed_count == 0 {
-            "Deleted"
-        } else if summary.trashed_count > 0 && summary.permanent_count == 0 {
-            "Trashed"
-        } else {
-            "Removed"
-        };
-        self.set_flash(
-            format!(
-                "{prefix}{verb} {target_label} · freed {}",
-                format::bytes(summary.freed_bytes)
-            ),
-            false,
-            Duration::from_secs(4),
-        );
+        let mut parts = Vec::new();
+        if summary.permanent_count > 0 {
+            parts.push(format!("Deleted {}", format::bytes(summary.permanent_bytes)));
+        }
+        if summary.trashed_count > 0 {
+            parts.push(format!("Trashed {}", format::bytes(summary.trashed_bytes)));
+        }
+        if let Some(delta) = summary.free_space_change {
+            let sign = if delta < 0 { "-" } else { "+" };
+            parts.push(format!("Free space {sign}{}", format::bytes(delta.unsigned_abs() as u64)));
+        }
+        if let Some(name) = single_name {
+            parts.push(name.to_string());
+        }
+        self.set_flash(format!("{prefix}{}", parts.join(" · ")), false, Duration::from_secs(5));
     }
 
     fn jump_to_culprit(&mut self) {
@@ -1426,9 +1370,9 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     if app.quit_after_delete && app.deleting.is_some() {
         draw_deleting_modal(frame, area, app);
     } else {
-        match app.overlay.clone() {
+        match &app.overlay {
             Overlay::Help => draw_help_modal(frame, area, &app.theme),
-            Overlay::ConfirmBatch { targets, mode } => draw_confirm_modal(frame, area, app, &targets, mode),
+            Overlay::ConfirmBatch { plan, excluded, cursor, .. } => draw_confirm_modal(frame, area, app, plan, excluded, *cursor),
             Overlay::None => {}
         }
     }
@@ -2134,8 +2078,8 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId])
             } else {
                 let n = tree.node(id);
                 if n.verdict.is_deletable() {
-                    let act = if n.verdict.prefers_permanent_delete() {
-                        "permanent delete (frees disk now)"
+                    let act = if effective_action(tree, id, DeleteMode::Smart) == EffectiveAction::Permanent {
+                        "permanent delete"
                     } else {
                         "move to Trash (Shift+Del for permanent)"
                     };
@@ -2188,7 +2132,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         };
         let p = Paragraph::new(Line::from(vec![
             Span::styled(" o ", Style::default().fg(t.badge_fg).bg(t.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" Mark items untouched for at least: {input}_"), Style::default().fg(t.fg)),
+            Span::styled(format!(" Mark caches and builds untouched for at least: {input}_"), Style::default().fg(t.fg)),
             preview,
             Span::styled("   [Enter] mark  [Esc] cancel", Style::default().fg(t.fg_muted)),
         ]));
@@ -2271,77 +2215,62 @@ fn draw_confirm_modal(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    targets: &[NodeId],
-    mode: DeleteMode,
+    plan: &DeletePlan,
+    excluded: &HashSet<NodeId>,
+    cursor: usize,
 ) {
-    let Some(tree) = &app.tree else {
-        return;
-    };
+    let Some(tree) = &app.tree else { return };
     let t = &app.theme;
-    let total_bytes: u64 = targets.iter().map(|&id| tree.node(id).size).sum();
-    let mode_label = match mode {
-        DeleteMode::Smart => "Smart (permanent for LLM/cache/junk, Trash for other files)",
-        DeleteMode::Permanent => "PERMANENT DELETE (frees disk immediately, cannot undo)",
-        DeleteMode::Trash => "Move to Trash (recoverable, empty Trash to reclaim space)",
-    };
-
+    let count = plan.items.len();
+    let mut permanent = 0u64;
+    let mut trash = 0u64;
+    for row in &plan.items {
+        if !excluded.contains(&row.id) {
+            let bytes = tree.node(row.id).size;
+            match row.action {
+                EffectiveAction::Permanent => permanent = permanent.saturating_add(bytes),
+                EffectiveAction::Trash => trash = trash.saturating_add(bytes),
+            }
+        }
+    }
+    let modal = centered_rect(100, (count.min(30) as u16 + 6).min(area.height), area);
+    let height = modal.height.saturating_sub(6) as usize;
+    let start = cursor.saturating_sub(height / 2).min(count.saturating_sub(height));
+    let title = if plan.dry_run { " DRY RUN " } else { " Review deletions " };
     let mut lines = vec![
+        Line::from(format!(" {}/{}   {} selected", cursor + 1, count, count - excluded.len())),
         Line::from(vec![
-            Span::styled(
-                if app.opts.dry_run { " [DRY-RUN] " } else { " Confirm deletion " },
-                Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "  {} item(s) · {}",
-                    targets.len(),
-                    format::bytes(total_bytes)
-                ),
-                Style::default().fg(t.fg),
-            ),
+            Span::styled(format!(" Permanent {}  ", format::bytes(permanent)), Style::default().fg(t.bright_red)),
+            Span::styled(format!("Trash {}", format::bytes(trash)), Style::default().fg(t.yellow)),
         ]),
-        Line::from(Span::styled(format!(" Mode: {mode_label}"), Style::default().fg(t.yellow))),
-        Line::from(""),
     ];
-
-    for &id in targets.iter().take(10) {
-        let n = tree.node(id);
-        let act = match effective_action(tree, id, mode) {
-            EffectiveAction::Permanent => ("PERM ", t.bright_red),
-            EffectiveAction::Trash => ("TRASH", t.yellow),
+    for (index, row) in plan.items.iter().enumerate().skip(start).take(height) {
+        let (tag, color) = if excluded.contains(&row.id) {
+            ("SKIP ", t.fg_muted)
+        } else if row.action == EffectiveAction::Permanent {
+            ("PERM ", t.bright_red)
+        } else {
+            ("TRASH", t.yellow)
         };
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {} ", act.0), Style::default().fg(act.1)),
-            Span::styled(format!("{:>9}  ", format::bytes(n.size)), Style::default().fg(t.fg)),
-            Span::styled(shorten_home(&n.path, &tree.home_path), Style::default().fg(t.fg_file)),
-        ]));
+        let pointer = if index == cursor { ">" } else { " " };
+        let path = shorten_home(&row.path, &tree.home_path);
+        let mut line = Line::from(vec![
+            Span::styled(format!("{pointer} {tag} "), Style::default().fg(color)),
+            Span::raw(format!("{:>9}  ", format::bytes(tree.node(row.id).size))),
+            Span::raw(truncate_middle(&path, modal.width.saturating_sub(21) as usize)),
+        ]);
+        if index == cursor {
+            line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+        }
+        lines.push(line);
     }
-    if targets.len() > 10 {
-        lines.push(Line::from(Span::styled(
-            format!("  ... and {} more item(s)", targets.len() - 10),
-            Style::default().fg(t.fg_muted),
-        )));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(" [y/Enter] Confirm ", Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD)),
-        Span::styled("  [p] Permanent  [t] Trash  [a] Smart  [Esc/n] Cancel", Style::default().fg(t.fg_file)),
-    ]));
-
-    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
-    let modal = centered_rect(76, h, area);
+    lines.push(Line::from(" ↑↓ Move  Space Skip/restore  g Group  All: p Permanent  t Trash  a Smart"));
+    lines.push(Line::from(" Enter/y Confirm  Esc Cancel  P/T/A Selected row"));
     frame.render_widget(Clear, modal);
-    let widget = Paragraph::new(lines)
-        .style(t.modal_style())
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .title(" Review Marked Deletions ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.bright_red)),
-        );
-    frame.render_widget(widget, modal);
+    frame.render_widget(Paragraph::new(lines).style(t.modal_style()).block(
+        Block::default().title(title).borders(Borders::ALL)
+            .border_style(Style::default().fg(t.bright_red))
+    ), modal);
 }
 
 fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
@@ -2362,7 +2291,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Space             Toggle mark & move down"),
         Line::from("  m                 Toggle mark in place"),
         Line::from("  M (Shift+m)       Mark visible caches & junk (skips agent sessions/worktrees)"),
-        Line::from("  o                 Mark visible items untouched for N days (30, 2w, 3mo, 1y)"),
+        Line::from("  o                 Mark caches and builds untouched for N days (30, 2w, 3mo, 1y)"),
         Line::from("  u                 Clear all marks"),
         Line::from("  x                 Review & delete all marked items"),
         Line::from("  D / Alt+d         Delete highlighted item RIGHT AWAY (non-blocking)"),
@@ -2370,7 +2299,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Ctrl+x            Cancel background cleanup in progress"),
         Line::from(""),
         Line::from(Span::styled(" Safety", Style::default().fg(t.green).add_modifier(Modifier::BOLD))),
-        Line::from("  LLM/cache/junk/Trash delete permanently to free disk immediately."),
+        Line::from("  Caches, builds and Trash delete permanently. Sessions go to Trash."),
         Line::from("  Regular files move to Trash by default. Credentials, SSH, GPG & OS dirs are locked."),
         Line::from(""),
         Line::from(Span::styled(" Press Esc, Enter, or ? to close", Style::default().fg(t.fg_muted))),
@@ -3254,14 +3183,14 @@ mod tests {
     fn o_marks_the_visible_items_untouched_for_the_days_typed() {
         let tmp = crate::testdir::TestDir::new("tui-age-mark");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        for dir in ["stale", "mixed"] {
+        for dir in ["node_modules", ".next"] {
             std::fs::create_dir(root.join(dir)).unwrap();
         }
-        for (file, days) in [("old.bin", 40), ("new.bin", 0), ("stale/a.bin", 40), ("mixed/old.bin", 40), ("mixed/new.bin", 0)] {
+        for (file, days) in [("old.bin", 40), ("new.bin", 0), ("node_modules/a.bin", 40), (".next/old.bin", 40), (".next/new.bin", 0)] {
             std::fs::write(root.join(file), vec![b'x'; 9_000]).unwrap();
             untouched_for(&root.join(file), days);
         }
-        for dir in ["stale", "mixed"] {
+        for dir in ["node_modules", ".next"] {
             untouched_for(&root.join(dir), 40);
         }
         let mut app = app_showing(&root);
@@ -3272,12 +3201,12 @@ mod tests {
         assert!(app.age_input.is_some() && app.marked.is_empty());
 
         type_age(&mut app, "30");
-        assert!(screen(&mut app).contains("Mark items untouched for at least: 30_   2 item(s) · "));
+        assert!(screen(&mut app).contains("Mark caches and builds untouched for at least: 30_   1 item(s) · "));
         press(&mut app, KeyCode::Enter);
 
         assert!(app.age_input.is_none());
-        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("old.bin"), root.join("stale")]);
-        assert_eq!(flash_text(&app), "Marked 2 item(s) untouched for 30+ days · press [x] to review & delete");
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("node_modules")]);
+        assert_eq!(flash_text(&app), "Marked 1 item(s) untouched for 30+ days · press [x] to review & delete");
         type_age(&mut app, "");
         assert!(screen(&mut app).contains("at least: _"));
         press(&mut app, KeyCode::Esc);
@@ -3290,7 +3219,7 @@ mod tests {
     fn scan_unmarks_an_age_mark_whose_folder_changed_but_keeps_a_hand_mark() {
         let tmp = crate::testdir::TestDir::new("tui-age-recheck");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        for (dir, bytes) in [("keep", 90_000), ("stale", 9_000)] {
+        for (dir, bytes) in [("keep", 90_000), ("node_modules", 9_000)] {
             std::fs::create_dir(root.join(dir)).unwrap();
             let file = root.join(dir).join("a.bin");
             std::fs::write(&file, vec![b'x'; bytes]).unwrap();
@@ -3302,9 +3231,9 @@ mod tests {
         press(&mut app, KeyCode::Char('m'));
         type_age(&mut app, "30");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("keep"), root.join("stale")]);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("keep"), root.join("node_modules")]);
 
-        for dir in ["keep", "stale"] {
+        for dir in ["keep", "node_modules"] {
             std::fs::write(root.join(dir).join("new.bin"), b"n").unwrap();
         }
         land_partial_scan(&mut app, &news, &root);
@@ -3312,5 +3241,43 @@ mod tests {
 
         assert_eq!(paths(&app, app.marked.keys().copied()), [root.join("keep")]);
         assert!(flash_text(&app).ends_with(" · unmarked 1 item(s) changed since marking"), "{}", flash_text(&app));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_reaches_the_last_row_and_executes_only_included_actions() {
+        let tmp = crate::testdir::TestDir::new("review");
+        for i in 1..=35 {
+            std::fs::write(tmp.path().join(format!("row-{i:02}")), vec![1; i * 4096]).unwrap();
+        }
+        let mut app = app_showing(tmp.path());
+        for _ in 1..=35 {
+            press(&mut app, KeyCode::Char(' '));
+        }
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::End);
+        let shown = screen_of_width(&mut app, 76);
+        assert!(shown.contains("35/35") && shown.contains("row-01"), "{shown}");
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.marked.len(), 35);
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(screen_of_width(&mut app, 76).contains("34 selected"));
+        press(&mut app, KeyCode::Enter);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.deleting.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_delete();
+            std::thread::yield_now();
+        }
+        assert_eq!(paths(&app, app.visible_nodes()), [tmp.path().canonicalize().unwrap().join("row-02")]);
+        let smallest = app.tree.as_ref().unwrap().nodes.iter().find(|n| n.name == "row-01").unwrap();
+        assert!(flash_text(&app).contains(&format!("Deleted {} · Trashed", format::bytes(smallest.size))));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 35);
     }
 }

@@ -7,12 +7,12 @@
 
 ## Features
 
-`scour` scans your home directory or a path that you pass on the command line. It groups items into categories and puts safe LLM leftovers, caches, and build outputs in a top Quick Clean list.
+`scour` scans your home directory or a path that you pass on the command line. It groups items into categories and puts caches and build outputs in a top Quick Clean list.
 
 The interface supports these actions:
 
 - Mark items for batch deletion, review the total size, and delete them together.
-- Mark everything in the current list that has not changed in a number of days with `o`, where the age of a folder is the age of its newest file. If a running scan finds a newer file in a marked folder, `scour` removes that mark.
+- Mark visible caches and build outputs that have not changed in a number of days with `o`, where the age of a folder is the age of its newest file. If a running scan finds a newer file in a marked folder, `scour` removes that mark.
 - Delete the selected item right away with a modifier key.
 - Jump straight to the culprit inside a large folder with `g`. A culprit is the deepest child that holds more than half of the parent size.
 - Filter by category or reclaimable verdict, sort by size, age, or name, and search by name.
@@ -25,10 +25,12 @@ The interface supports these actions:
 
 `scour` splits items into permanent deletions, Trash moves, and locked paths.
 
-- `scour` permanently deletes LLM leftovers, caches, Trash contents, and build junk so free disk space returns right away.
-- `scour` moves regular files to the system Trash by default so you can recover them.
+- Smart cleanup permanently deletes caches, build output and selected Trash contents.
+- `scour` moves agent history, scratch workspaces and regular files to the system Trash by default so you can recover them.
 - `scour` locks system directories, SSH keys, GPG keys, keyrings, browser profiles, and agent credentials. It refuses to delete them even if you press a direct delete key.
 - On Linux and macOS, `scour` stays on one filesystem. A scan does not count a disk, a network share, or a btrfs subvolume inside the scanned folder, and a permanent delete leaves it in place.
+
+In review, `p`, `t` and `a` choose permanent deletion, Trash and Smart for the batch, and uppercase applies to the selected row. After cleanup, the change in free space includes other disk activity during the operation.
 
 Do not press `Shift+Delete` or `Alt+Shift+D` on files that you want to keep. Those keys permanently delete regular files without moving them to the Trash.
 
@@ -98,9 +100,9 @@ These keys control the interactive terminal view. Press `?` inside `scour` at an
 | `Space` | Toggle mark on the current item and move down |
 | `m` | Toggle mark on the current item in place |
 | `M` | Mark visible caches and build junk (skips agent sessions and worktrees) |
-| `o` | Mark visible items that have not changed in a number of days, such as `30`, `2w`, `3mo`, or `1y` |
+| `o` | Mark visible caches and build outputs that have not changed in a number of days, such as `30`, `2w`, `3mo`, or `1y` |
 | `u` | Clear all marks |
-| `x` | Review marked items and confirm deletion |
+| `x` | Review every target with ↑/↓, skip or restore with Space, group by action with `g`, and confirm with Enter or cancel with Esc |
 | `D` or `Alt+d` | Delete the current item right away |
 | `Shift+Delete` or `Alt+Shift+D` | Permanently delete the current item right away |
 | `g` | Jump to the biggest culprit inside the selected folder |

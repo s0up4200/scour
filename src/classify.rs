@@ -294,11 +294,18 @@ const INSTALLER_EXTS: &[&str] = &["dmg", "pkg", "mpkg", "iso", "xip", "deb", "rp
 const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz", "zst"];
 
 pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
-    if !verdict.is_deletable() || is_protected(path, xdg) {
+    if !verdict.is_reclaimable()
+        || path.starts_with(&xdg.trash_files)
+        || path.starts_with(&xdg.mac_trash)
+        || path.starts_with(xdg.cache.join("agent-scratch"))
+        || is_protected(path, xdg)
+    {
         return false;
     }
     match verdict {
-        Verdict::Cache | Verdict::Junk => true,
+        Verdict::Cache => true,
+        Verdict::Junk => !path.extension().and_then(|s| s.to_str())
+            .is_some_and(|ext| INSTALLER_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))),
         Verdict::Llm => {
             if path.starts_with(&xdg.cache) || path.starts_with(&xdg.library_caches) {
                 return true;
@@ -1080,7 +1087,7 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
         {
             return Some(Classification {
                 verdict: Verdict::Llm,
-                reason: "Codex sessions, logs or cache · safe to prune".to_string(),
+                reason: "Codex sessions, logs or cache".to_string(),
             });
         }
     }
