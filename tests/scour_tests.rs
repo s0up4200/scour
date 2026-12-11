@@ -1192,3 +1192,143 @@ fn scan_changes_total_matches_disk_usage_delta_over_many_snapshots() {
         previous = now;
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn developer_report_groups_sessions_and_distinguishes_active_projects_and_orphan_caches() {
+    use scour::developer::inspect;
+    let tmp = TempDir::new("developer");
+    let root = tmp.path().canonicalize().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+    for project in ["idle", "active"] {
+        let path = root.join(project);
+        fs::create_dir_all(path.join("node_modules")).unwrap();
+        fs::write(path.join("node_modules/data"), vec![1; 8192]).unwrap();
+        for entry in ["node_modules/data", "node_modules", ""] {
+            fs::File::open(path.join(entry))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    fs::write(root.join("active/source"), b"new").unwrap();
+    for dir in [
+        ".claude/projects/project-a",
+        ".codex/sessions/2026/12",
+        "src/__pycache__",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for i in 1..=2 {
+        fs::write(
+            root.join(format!(".claude/projects/project-a/{i}.jsonl")),
+            b"private text",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!(".codex/sessions/2026/12/rollout-{i}.jsonl")),
+            b"{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/project-b\"}}\nprivate text",
+        )
+        .unwrap();
+    }
+    for name in ["present", "missing"] {
+        fs::write(
+            root.join(format!("src/__pycache__/{name}.cpython-312.pyc")),
+            b"cache",
+        )
+        .unwrap();
+    }
+    fs::write(root.join("src/present.py"), b"source").unwrap();
+    std::os::unix::fs::symlink(
+        root.join(".claude/projects"),
+        root.join(".codex/archived_sessions"),
+    )
+    .unwrap();
+    let tree = scan_path(&root);
+    let report = inspect(&tree, false).unwrap();
+    assert_eq!(report.idle_builds.len(), 1);
+    assert!(report.idle_builds[0].path.ends_with("idle/node_modules"));
+    assert_eq!(report.orphan_caches.len(), 1);
+    assert!(
+        report.orphan_caches[0]
+            .path
+            .ends_with("missing.cpython-312.pyc")
+    );
+    assert_eq!(report.sessions.len(), 2);
+    assert!(report.sessions.iter().all(|s| s.count == 2 && s.latest > 0));
+    let text = report.plain();
+    assert!(text.contains("project-a") && text.contains("/project-b"));
+    assert!(!text.contains("private text"));
+    assert!(root.join("idle/node_modules/data").exists());
+}
+
+#[test]
+fn developer_report_separates_merge_status_from_unsaved_work_and_missing_checkouts() {
+    use scour::developer::inspect;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let tmp = TempDir::new("worktrees");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args(["-c", "core.hooksPath=/dev/null"]);
+        cmd
+    };
+    assert!(
+        git()
+            .args(["init", "-q", "-b", "trunk"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut import = git()
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import.stdin.take().unwrap().write_all(b"commit refs/heads/trunk\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\ndata 4\ntest\n\ncommit refs/heads/topic\ncommitter Fixture <fixture@example.invalid> 1700000001 +0000\ndata 5\nahead\nfrom refs/heads/trunk\n\ndone\n").unwrap();
+    assert!(import.wait().unwrap().success());
+    for args in [
+        vec!["worktree", "add", "-q", "-b", "finished", "../has space"],
+        vec!["worktree", "add", "-q", "../other", "topic"],
+        vec!["worktree", "add", "-q", "-b", "old", "../gone"],
+    ] {
+        assert!(git().args(args).status().unwrap().success());
+    }
+    fs::write(tmp.path().join("has space/local"), b"unsaved").unwrap();
+    fs::rename(tmp.path().join("gone"), tmp.path().join("moved")).unwrap();
+    let tree = scan_path(&repo);
+    assert!(inspect(&tree, false).unwrap().worktrees.is_empty());
+    let report = inspect(&tree, true).unwrap();
+    let row = |name| {
+        report
+            .worktrees
+            .iter()
+            .find(|r| r.path.ends_with(name))
+            .unwrap()
+    };
+    assert_eq!(row("has space").merged, Some(true));
+    assert_eq!(row("has space").dirty, Some(true));
+    assert_eq!(row("other").merged, Some(false));
+    assert_eq!(row("other").dirty, Some(false));
+    assert!(row("gone").prunable);
+    assert_eq!(row("gone").dirty, None);
+    assert_eq!(
+        fs::read(tmp.path().join("has space/local")).unwrap(),
+        b"unsaved"
+    );
+    assert!(
+        git()
+            .args(["config", "--local", "filter.fixture.clean", "false"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let guarded = inspect(&tree, true).unwrap();
+    assert!(guarded.worktrees.iter().all(|row| row.dirty.is_none()));
+}
