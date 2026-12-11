@@ -1,5 +1,6 @@
 use crate::classify::{is_bulk_mark_safe, is_whole_unit};
 use crate::disk::XdgDirs;
+use crate::preferences::{Preferences, SortMode};
 use crate::delete::{
     DeleteBatchOutcome, DeleteMode, DeletePlan, DeleteProgress, DeleteSummary, EffectiveAction,
     apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct TuiOptions {
+    pub preferences: Preferences,
     pub scan: ScanOptions,
     pub initial_category: Option<Category>,
     pub dry_run: bool,
@@ -71,13 +73,6 @@ impl FilterMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortMode {
-    Size,
-    Age,
-    Name,
-}
-
 impl SortMode {
     fn next(self) -> Self {
         match self {
@@ -111,19 +106,30 @@ enum Overlay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Plain,
+    Bulk,
     UntouchedSince(i64),
 }
 
 impl Mark {
-    fn still_holds(self, mtime_secs: i64) -> bool {
+    fn still_holds(self, tree: &DirTree, id: NodeId, xdg: &XdgDirs) -> bool {
+        let n = tree.node(id);
+        if self != Mark::Plain && !bulk_candidate(tree, id, xdg) {
+            return false;
+        }
+        let mtime_secs = n.mtime_secs;
         match self {
-            Mark::Plain => true,
+            Mark::Plain | Mark::Bulk => n.verdict.is_deletable(),
             Mark::UntouchedSince(cutoff) => mtime_secs > 0 && mtime_secs <= cutoff,
         }
     }
 }
 
 const DAY_SECS: i64 = 86_400;
+
+fn bulk_candidate(tree: &DirTree, id: NodeId, xdg: &XdgDirs) -> bool {
+    let n = tree.node(id);
+    tree.preferences.permits_bulk(n, tree.now_secs) && is_bulk_mark_safe(&n.path, n.verdict, xdg)
+}
 
 fn parse_age_days(input: &str) -> Option<i64> {
     let input = input.trim().to_ascii_lowercase();
@@ -225,6 +231,7 @@ impl App {
         let (theme_watcher, theme) = ThemeWatcher::new();
 
         let mut app = Self {
+            sort: opts.preferences.sort,
             opts,
             theme,
             theme_watcher,
@@ -244,7 +251,6 @@ impl App {
             marked: HashMap::new(),
             changed_since_marked: 0,
             filter: FilterMode::All,
-            sort: SortMode::Size,
             search_active: false,
             search_query: String::new(),
             age_input: None,
@@ -321,7 +327,8 @@ impl App {
         self.tree.is_none() || self.growing
     }
 
-    fn show(&mut self, tree: DirTree, growing: bool) -> usize {
+    fn show(&mut self, mut tree: DirTree, growing: bool) -> usize {
+        tree.apply_preferences(self.opts.preferences.clone());
         let place = self.place().filter(|_| self.steered);
         let earlier = self.tree.replace(tree).filter(|_| growing);
         self.growing = growing;
@@ -388,11 +395,12 @@ impl App {
         if tree.single_path_mode && self.nav_stack.is_empty() && !place.folders.is_empty() {
             self.nav_stack.push(tree.root);
         }
+        let xdg = XdgDirs::from_home(tree.home_path.clone());
         let mut gone = 0;
         for (path, is_dir, mark) in &place.marked {
             match tree.find_listing(path, list).filter(|&id| tree.node(id).is_dir == *is_dir) {
                 None => gone += 1,
-                Some(id) if mark.still_holds(tree.node(id).mtime_secs) => {
+                Some(id) if mark.still_holds(tree, id, &xdg) => {
                     self.marked.insert(id, *mark);
                 }
                 Some(_) => self.changed_since_marked += 1,
@@ -879,7 +887,7 @@ impl App {
         let mut ids = self.visible_nodes();
         ids.retain(|&id| {
             let n = tree.node(id);
-            n.mtime_secs > 0 && n.mtime_secs <= cutoff && is_bulk_mark_safe(&n.path, n.verdict, &xdg)
+            n.mtime_secs > 0 && n.mtime_secs <= cutoff && bulk_candidate(tree, id, &xdg)
         });
         AgeMatches { cutoff, ids }
     }
@@ -1093,8 +1101,9 @@ impl App {
         let mut skipped_sessions = 0usize;
         for id in visible {
             let n = tree.node(id);
-            if is_bulk_mark_safe(&n.path, n.verdict, &xdg) {
-                if self.marked.insert(id, Mark::Plain).is_none() {
+            if bulk_candidate(tree, id, &xdg) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.marked.entry(id) {
+                    entry.insert(Mark::Bulk);
                     added += 1;
                 }
             } else if n.verdict == Verdict::Llm && n.verdict.is_deletable() {
@@ -1311,6 +1320,9 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
         }
     }
 
+    if !app.opts.dry_run {
+        app.opts.preferences.save_sort(app.sort)?;
+    }
     Ok(())
 }
 
@@ -2443,6 +2455,7 @@ mod tests {
         dry_run: bool,
     ) -> (App, mpsc::Sender<ScanNews>) {
         let mut app = App::new(TuiOptions {
+            preferences: Preferences::default(),
             scan: ScanOptions {
                 path: Some(dir.to_path_buf()),
                 include_system: false,
@@ -3279,5 +3292,32 @@ mod tests {
         let smallest = app.tree.as_ref().unwrap().nodes.iter().find(|n| n.name == "row-01").unwrap();
         assert!(flash_text(&app).contains(&format!("Deleted {} · Trashed", format::bytes(smallest.size))));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 35);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preferences_limit_both_bulk_keys_and_remember_the_sort() {
+        let tmp = crate::testdir::TestDir::new("prefs");
+        let root = tmp.path().canonicalize().unwrap();
+        let config = root.join("config.toml");
+        std::fs::write(&config, "min_age_days = 7\nmin_bytes = 8192\nremember_sort = true\nsort = 'name'").unwrap();
+        for (dir, age, bytes) in [(".next", 40, 32768), (".nuxt", 40, 10), (".turbo", 1, 65536)] {
+            let folder = root.join(dir);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("data"), vec![1; bytes]).unwrap();
+            untouched_for(&folder.join("data"), age);
+            untouched_for(&folder, age);
+        }
+        let (mut app, news) = app_awaiting_news(&root, true);
+        app.opts.preferences = Preferences::load(&config, &root).unwrap();
+        land_fresh_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Char('M'));
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join(".next")]);
+        press(&mut app, KeyCode::Char('u'));
+        type_age(&mut app, "1");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paths(&app, app.marked.keys().copied()), [root.join(".next")]);
+        app.opts.preferences.save_sort(SortMode::Age).unwrap();
+        assert_eq!(Preferences::load(&config, &root).unwrap().sort, SortMode::Age);
     }
 }

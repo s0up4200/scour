@@ -6,6 +6,7 @@ pub mod disk;
 pub mod format;
 pub mod model;
 pub mod plain;
+pub mod preferences;
 pub mod scanner;
 #[cfg(all(test, unix))]
 mod testdir;

@@ -263,6 +263,7 @@ impl Scanned<'_> {
         let category_roots = build_category_roots(&nodes, self.root, *single_path_mode, self.xdg);
         let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg);
         DirTree {
+            preferences: Default::default(),
             root: self.root,
             scan_path: path.clone(),
             home_path: self.xdg.home.clone(),
@@ -350,7 +351,8 @@ pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
         return;
     }
 
-    let fresh = assemble_on(expand_pool(), sink, &xdg, tree.now_secs);
+    let mut fresh = assemble_on(expand_pool(), sink, &xdg, tree.now_secs);
+    tree.preferences.protect(&mut fresh);
     let mut child_ids = if was_summarized {
         Vec::new()
     } else {

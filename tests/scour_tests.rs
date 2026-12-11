@@ -1108,3 +1108,34 @@ mod generated_trees {
         }
     }
 }
+
+#[test]
+fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
+    use scour::preferences::Preferences;
+    let tmp = TempDir::new("preferences");
+    let home = tmp.path().canonicalize().unwrap();
+    let config = home.join("config.toml");
+    let modules = home.join("node_modules");
+    for name in ["keep", "keeper"] {
+        fs::create_dir_all(modules.join(name)).unwrap();
+        fs::write(modules.join(name).join("item"), b"keep").unwrap();
+    }
+    let mut tree = scan_path(&home);
+    let id = tree.find(&modules).unwrap();
+    assert!(tree.quick_clean.contains(&id));
+    fs::write(&config, "exclude = ['~/node_modules/keep']").unwrap();
+    tree.apply_preferences(Preferences::load(&config, &home).unwrap());
+    assert!(!tree.quick_clean.contains(&id));
+    expand_summarized_node(&mut tree, id);
+    let keep = tree.find(&modules.join("keep")).unwrap();
+    let sibling = tree.find(&modules.join("keeper")).unwrap();
+    for mode in [DeleteMode::Smart, DeleteMode::Permanent, DeleteMode::Trash] {
+        assert!(plan_delete(&tree, &[id], mode, false).items.is_empty());
+        assert!(plan_delete(&tree, &[keep], mode, false).items.is_empty());
+        assert_eq!(plan_delete(&tree, &[sibling], mode, false).items.len(), 1);
+    }
+    for bad in ["exlude = ['~/x']", "exclude = ['../x']", "exclude = ['~/one/../two']", "sort = 'bad'"] {
+        fs::write(&config, bad).unwrap();
+        assert!(Preferences::load(&config, &home).is_err(), "{bad}");
+    }
+}

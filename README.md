@@ -112,3 +112,17 @@ These keys control the interactive terminal view. Press `?` inside `scour` at an
 | `r` | Rescan the disk |
 | `?` | Show all keybindings |
 | `q` | Quit |
+
+## Optional cleanup preferences
+
+Create `$XDG_CONFIG_HOME/scour/config.toml` (usually `~/.config/scour/config.toml`) to set defaults.
+
+```toml
+exclude = ["~/projects/keep", "/data/archive"]
+min_age_days = 7
+min_bytes = 1048576
+sort = "size" # size, age, name
+remember_sort = true
+```
+
+Excluded paths still count toward disk usage, but Scour locks them, their contents and their parents against deletion. The minimums apply to Quick Clean, `M` and `o`, and the optional sort preference saves on exit outside dry runs.
