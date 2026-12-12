@@ -410,6 +410,7 @@ impl DirTree {
 }
 
 pub struct ScanProgress {
+    pub(crate) shared_bytes: Option<AtomicU64>,
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
@@ -421,6 +422,7 @@ pub struct ScanProgress {
 impl ScanProgress {
     pub fn new() -> Self {
         Self {
+            shared_bytes: None,
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),

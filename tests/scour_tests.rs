@@ -290,6 +290,7 @@ fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
 
     for rel in [".codex/sessions", ".claude/projects", ".t3/scratch"] {
         let mut history = tree.clone();
+        history.home_path = tree.scan_path.clone();
         history.nodes[keep_id.0].path = history.home_path.join(rel);
         history.nodes[keep_id.0].verdict = Verdict::Llm;
         let result = delete_nodes(&mut history, &[keep_id], DeleteMode::Smart, true);
@@ -452,7 +453,9 @@ fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
     fs::write(tmp.path().join("item"), b"cache").unwrap();
     let mut tree = scan_path(tmp.path());
     let item = tree.node(tree.root).children[0];
-    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    tree.home_path = tree.scan_path.clone();
+    let mut xdg = XdgDirs::from_home(tree.home_path.clone());
+    xdg.cache = tree.home_path.join(".cache");
     for root in [&xdg.cache, &xdg.library_caches] {
         for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
             let path = root.join(name);
@@ -1182,6 +1185,62 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
         fs::write(&config, bad).unwrap();
         assert!(Preferences::load(&config, &home).is_err(), "{bad}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_changes_count_hardlinked_data_once_without_assigning_it_to_a_racing_folder() {
+    use scour::changes::compare;
+    let home = TempDir::new("shared");
+    let root = home.path().join("projects");
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    for folder in ["a", "b", "node_modules"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    compare(&opts, &state, false, 20).unwrap();
+    let original = root.join("a/file");
+    fs::write(&original, vec![1; 32768]).unwrap();
+    fs::hard_link(&original, root.join("b/link")).unwrap();
+    fs::hard_link(&original, root.join("node_modules/link")).unwrap();
+    let added = compare(&opts, &state, false, 20).unwrap();
+    let bytes = allocated_bytes(&original);
+    assert_eq!(added.delta_bytes, i128::from(bytes));
+    assert!(added.changes.is_empty());
+    assert_eq!(added.shared_delta_bytes, Some(i128::from(bytes)));
+    assert!(added.plain().contains("Shared hard links"));
+    let normal = scan_path(&root);
+    assert_eq!(normal.node(normal.root).size, bytes);
+    for _ in 0..8 {
+        let same = compare(&opts, &state, false, 20).unwrap();
+        assert_eq!(same.delta_bytes, 0);
+        assert!(same.changes.is_empty());
+    }
+    fs::write(&original, vec![2; 131072]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(
+        growth.delta_bytes,
+        i128::from(allocated_bytes(&original)) - i128::from(bytes)
+    );
+    assert!(growth.changes.is_empty());
+    assert_eq!(growth.shared_delta_bytes, Some(growth.delta_bytes));
+    let path = fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("shared_bytes");
+    legacy["sizes"]["a"] = bytes.into();
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let migrated = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(migrated.delta_bytes, growth.delta_bytes);
+    assert_eq!(migrated.shared_delta_bytes, None);
+    assert!(migrated.changes.is_empty());
 }
 
 #[cfg(unix)]
