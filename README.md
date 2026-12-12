@@ -131,6 +131,8 @@ Excluded paths still count toward disk usage, but Scour locks them, their conten
 
 Run `scour --changes [PATH]` twice to see growth and shrinkage by folder since the previous comparison, with direct files grouped under their parent and `.` for the scan root. Each scan path gets a private snapshot of folder names, sizes and time under `$XDG_STATE_HOME/scour` (usually `~/.local/state/scour`).
 
+On Linux and macOS, comparisons count files with multiple hard links once under “Shared hard links” so the scan order cannot change folder totals. A comparison with an older snapshot shows only the total when shared data cannot be compared by folder.
+
 ```bash
 scour --changes
 scour --changes --dry-run          # compare without replacing the snapshot

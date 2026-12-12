@@ -290,6 +290,7 @@ fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
 
     for rel in [".codex/sessions", ".claude/projects", ".t3/scratch"] {
         let mut history = tree.clone();
+        history.home_path = tree.scan_path.clone();
         history.nodes[keep_id.0].path = history.home_path.join(rel);
         history.nodes[keep_id.0].verdict = Verdict::Llm;
         let result = delete_nodes(&mut history, &[keep_id], DeleteMode::Smart, true);
@@ -452,7 +453,9 @@ fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
     fs::write(tmp.path().join("item"), b"cache").unwrap();
     let mut tree = scan_path(tmp.path());
     let item = tree.node(tree.root).children[0];
-    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    tree.home_path = tree.scan_path.clone();
+    let mut xdg = XdgDirs::from_home(tree.home_path.clone());
+    xdg.cache = tree.home_path.join(".cache");
     for root in [&xdg.cache, &xdg.library_caches] {
         for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
             let path = root.join(name);
@@ -1184,6 +1187,117 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_changes_preserve_distinct_raw_folder_names_and_scan_roots() {
+    use scour::changes::compare;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let home = TempDir::new("raw-paths");
+    let root = home.path().join(OsStr::from_bytes(b"root-\xff"));
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    let names: Vec<_> = (0x80..=0xff)
+        .map(|byte| OsStr::from_bytes(&[b'd', b'i', b'r', b'-', byte]).to_owned())
+        .collect();
+    for name in names
+        .iter()
+        .map(|name| name.as_os_str())
+        .chain([OsStr::new("dir-�")])
+    {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), vec![1; 8192]).unwrap();
+    }
+    let first = compare(&opts, &state, false, 20).unwrap();
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(
+        json["root"],
+        serde_json::to_value(first.root.as_os_str()).unwrap()
+    );
+    assert!(
+        compare(&opts, &state, false, 20)
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    for name in &names {
+        fs::remove_dir_all(root.join(name)).unwrap();
+    }
+    let removed = compare(&opts, &state, false, names.len()).unwrap();
+    assert_eq!(removed.changes.len(), names.len());
+    for name in &names {
+        assert!(
+            removed
+                .changes
+                .iter()
+                .any(|change| change.path == Path::new(name) && change.delta_bytes < 0)
+        );
+    }
+    let json = serde_json::to_value(&removed).unwrap();
+    assert_ne!(json["changes"][0]["path"], json["changes"][1]["path"]);
+    assert!(removed.plain().contains(r"dir-\xfe"));
+    assert!(removed.plain().contains(r"dir-\xff"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_changes_count_hardlinked_data_once_without_assigning_it_to_a_racing_folder() {
+    use scour::changes::compare;
+    let home = TempDir::new("shared");
+    let root = home.path().join("projects");
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    for folder in ["a", "b", "node_modules"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    compare(&opts, &state, false, 20).unwrap();
+    let original = root.join("a/file");
+    fs::write(&original, vec![1; 32768]).unwrap();
+    fs::hard_link(&original, root.join("b/link")).unwrap();
+    fs::hard_link(&original, root.join("node_modules/link")).unwrap();
+    let added = compare(&opts, &state, false, 20).unwrap();
+    let bytes = allocated_bytes(&original);
+    assert_eq!(added.delta_bytes, i128::from(bytes));
+    assert!(added.changes.is_empty());
+    assert_eq!(added.shared_delta_bytes, Some(i128::from(bytes)));
+    assert!(added.plain().contains("Shared hard links"));
+    let normal = scan_path(&root);
+    assert_eq!(normal.node(normal.root).size, bytes);
+    for _ in 0..8 {
+        let same = compare(&opts, &state, false, 20).unwrap();
+        assert_eq!(same.delta_bytes, 0);
+        assert!(same.changes.is_empty());
+    }
+    fs::write(&original, vec![2; 131072]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(
+        growth.delta_bytes,
+        i128::from(allocated_bytes(&original)) - i128::from(bytes)
+    );
+    assert!(growth.changes.is_empty());
+    assert_eq!(growth.shared_delta_bytes, Some(growth.delta_bytes));
+    let path = fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("shared_bytes");
+    legacy["sizes"]["a"] = bytes.into();
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let migrated = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(migrated.delta_bytes, growth.delta_bytes);
+    assert_eq!(migrated.shared_delta_bytes, None);
+    assert!(migrated.changes.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn scan_changes_ignore_intentional_privacy_skips_but_keep_the_last_complete_scan() {
@@ -1359,6 +1473,50 @@ fn developer_report_groups_sessions_and_distinguishes_active_projects_and_orphan
     assert!(text.contains("project-a") && text.contains("/project-b"));
     assert!(!text.contains("private text"));
     assert!(root.join("idle/node_modules/data").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn developer_report_keeps_native_git_paths_and_displays_non_utf8_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new("git-bytes");
+    let repo = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(std::ffi::OsStr::from_bytes(b"repo-\xff"));
+    let cache = repo.join("__pycache__");
+    fs::create_dir_all(&cache).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args(["init", "-q", "-b", "trunk"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repo.join("local"), b"unsaved").unwrap();
+    fs::write(cache.join("gone.cpython-312.pyc"), b"cache").unwrap();
+    let report = scour::developer::inspect(&scan_path(&repo), true).unwrap();
+    assert_eq!(report.worktrees[0].path, repo);
+    assert_eq!(report.worktrees[0].dirty, Some(true));
+    assert!(report.plain().contains("repo-�"));
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(
+        json["worktrees"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("repo-�")
+    );
+    assert!(
+        json["orphan_caches"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("repo-�")
+    );
 }
 
 #[test]
