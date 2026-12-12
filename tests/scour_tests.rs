@@ -1420,6 +1420,50 @@ fn developer_report_groups_sessions_and_distinguishes_active_projects_and_orphan
     assert!(root.join("idle/node_modules/data").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn developer_report_keeps_native_git_paths_and_displays_non_utf8_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new("git-bytes");
+    let repo = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(std::ffi::OsStr::from_bytes(b"repo-\xff"));
+    let cache = repo.join("__pycache__");
+    fs::create_dir_all(&cache).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args(["init", "-q", "-b", "trunk"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repo.join("local"), b"unsaved").unwrap();
+    fs::write(cache.join("gone.cpython-312.pyc"), b"cache").unwrap();
+    let report = scour::developer::inspect(&scan_path(&repo), true).unwrap();
+    assert_eq!(report.worktrees[0].path, repo);
+    assert_eq!(report.worktrees[0].dirty, Some(true));
+    assert!(report.plain().contains("repo-�"));
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(
+        json["worktrees"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("repo-�")
+    );
+    assert!(
+        json["orphan_caches"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("repo-�")
+    );
+}
+
 #[test]
 fn developer_report_separates_merge_status_from_unsaved_work_and_missing_checkouts() {
     use scour::developer::inspect;

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Serialize, Default)]
 pub struct Worktree {
+    #[serde(serialize_with = "crate::developer::serialize_path")]
     pub path: PathBuf,
     pub branch: Option<String>,
     pub merged: Option<bool>,
@@ -99,25 +100,46 @@ pub fn list(repo: &Path) -> io::Result<Vec<Worktree>> {
     if code != Some(0) || !bytes.ends_with(b"\0\0") {
         return Err(io::Error::other("could not list Git worktrees"));
     }
-    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    let mut fields = bytes[..bytes.len() - 1].split(|&b| b == 0);
     let mut result = Vec::new();
     let mut base = None;
-    for record in text.split("\0\0").filter(|s| !s.is_empty()) {
-        let mut row = Worktree::default();
+    while let Some(first) = fields.next() {
+        let path = first
+            .strip_prefix(b"worktree ")
+            .ok_or_else(|| io::Error::other("missing Git worktree path"))?;
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(path))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(std::str::from_utf8(path).map_err(io::Error::other)?);
+        let mut row = Worktree {
+            path,
+            ..Worktree::default()
+        };
         let mut head = None;
-        for field in record.split('\0') {
-            let (key, value) = field.split_once(' ').unwrap_or((field, ""));
+        for field in fields.by_ref().take_while(|f| !f.is_empty()) {
+            let mut parts = field.splitn(2, |&b| b == b' ');
+            let key = parts.next().unwrap();
+            let value = parts.next().unwrap_or_default();
             match key {
-                "worktree" => row.path = value.into(),
-                "branch" => row.branch = Some(value.trim_start_matches("refs/heads/").into()),
-                "HEAD"
-                    if matches!(value.len(), 40 | 64)
-                        && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                {
-                    head = Some(value)
+                b"branch" => {
+                    row.branch = Some(
+                        String::from_utf8_lossy(
+                            value.strip_prefix(b"refs/heads/").unwrap_or(value),
+                        )
+                        .into_owned(),
+                    )
                 }
-                "locked" => row.locked = true,
-                "prunable" => row.prunable = true,
+                b"HEAD"
+                    if matches!(value.len(), 40 | 64)
+                        && value.iter().all(u8::is_ascii_hexdigit) =>
+                {
+                    head = std::str::from_utf8(value).ok()
+                }
+                b"locked" => row.locked = true,
+                b"prunable" => row.prunable = true,
                 _ => {}
             }
         }

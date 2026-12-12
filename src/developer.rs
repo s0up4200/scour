@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 pub struct Item {
+    #[serde(serialize_with = "serialize_path")]
     pub path: PathBuf,
     pub size: u64,
     pub reason: String,
@@ -31,6 +32,13 @@ pub struct Report {
     pub sessions: Vec<Sessions>,
     pub scanned_at: i64,
     pub skipped: u64,
+}
+
+pub(crate) fn serialize_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 fn display(value: &str) -> String {
