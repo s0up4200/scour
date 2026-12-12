@@ -3,6 +3,7 @@
 pub mod changes;
 pub mod classify;
 pub mod delete;
+pub mod developer;
 pub mod disk;
 pub mod format;
 pub mod model;
@@ -13,6 +14,7 @@ pub mod scanner;
 mod testdir;
 pub mod theme;
 pub mod tui;
+mod worktrees;
 #[cfg(unix)]
 mod walk;
 #[cfg(any(not(unix), test))]

@@ -32,6 +32,9 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["llm", "caches"], help = "Compare with the last --changes scan and save this one unless --dry-run")]
     changes: bool,
 
+    #[arg(long, conflicts_with_all = ["changes", "llm", "caches"], help = "Review inactive builds, caches and sessions, plus Git worktrees for an explicit repository")]
+    developer: bool,
+
     #[arg(long = "llm", help = "Focus on LLM & agent leftovers")]
     llm: bool,
 
@@ -67,6 +70,18 @@ fn main() -> ExitCode {
         include_system: !cli.no_system,
     };
 
+    if cli.developer {
+        let with_git = scan_opts.path.is_some();
+        let mut tree = scan(&ScanOptions { include_system: false, ..scan_opts }, Arc::new(ScanProgress::new()));
+        tree.apply_preferences(preferences);
+        let output = scour::developer::inspect(&tree, with_git)
+            .and_then(|report| if cli.json {
+                Ok(serde_json::to_string_pretty(&report)?)
+            } else {
+                Ok(report.plain())
+            });
+        return print_report(output);
+    }
     if cli.changes {
         let state = scour::preferences::snapshot_dir(&scour::disk::XdgDirs::detect().home);
         let output = scour::changes::compare(&scan_opts, &state, cli.dry_run, cli.top)
@@ -77,17 +92,7 @@ fn main() -> ExitCode {
                     Ok(report.plain())
                 }
             });
-        return match output {
-            Ok(text) => {
-                use std::io::Write;
-                let _ = writeln!(std::io::stdout(), "{text}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("scour: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        return print_report(output);
     }
 
     if cli.json || cli.plain || !std::io::stdout().is_terminal() {
@@ -128,4 +133,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn print_report(output: std::io::Result<String>) -> ExitCode {
+    use std::io::Write;
+    match output.and_then(|text| writeln!(std::io::stdout(), "{text}")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("scour: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -138,3 +138,16 @@ scour --changes
 scour --changes --dry-run          # compare without replacing the snapshot
 scour --changes ~/projects --json --top 10
 ```
+
+## Developer review
+
+`scour --developer` lists builds whose parent folder has been quiet for 30 days, possible orphan caches and Claude or Codex sessions by project and last activity. It reads Claude project folder names and Codex session headers and leaves all files in place.
+
+```bash
+scour --developer
+scour --developer ~/projects/example --json
+```
+
+Pass a trusted Git repository root to include worktrees, local changes outside submodules, locks and missing checkouts. “Merged” means the checkout’s commit is an ancestor of the main checkout’s commit, so squash merges can appear unmerged.
+
+Cache hints cover Python bytecode missing its source and selected tools absent from PATH. A tool may still be installed elsewhere.
