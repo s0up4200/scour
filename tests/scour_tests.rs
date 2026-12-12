@@ -1187,6 +1187,61 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_changes_preserve_distinct_raw_folder_names_and_scan_roots() {
+    use scour::changes::compare;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let home = TempDir::new("raw-paths");
+    let root = home.path().join(OsStr::from_bytes(b"root-\xff"));
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    let names: Vec<_> = (0x80..=0xff)
+        .map(|byte| OsStr::from_bytes(&[b'd', b'i', b'r', b'-', byte]).to_owned())
+        .collect();
+    for name in names
+        .iter()
+        .map(|name| name.as_os_str())
+        .chain([OsStr::new("dir-�")])
+    {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), vec![1; 8192]).unwrap();
+    }
+    let first = compare(&opts, &state, false, 20).unwrap();
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(
+        json["root"],
+        serde_json::to_value(first.root.as_os_str()).unwrap()
+    );
+    assert!(
+        compare(&opts, &state, false, 20)
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    for name in &names {
+        fs::remove_dir_all(root.join(name)).unwrap();
+    }
+    let removed = compare(&opts, &state, false, names.len()).unwrap();
+    assert_eq!(removed.changes.len(), names.len());
+    for name in &names {
+        assert!(
+            removed
+                .changes
+                .iter()
+                .any(|change| change.path == Path::new(name) && change.delta_bytes < 0)
+        );
+    }
+    let json = serde_json::to_value(&removed).unwrap();
+    assert_ne!(json["changes"][0]["path"], json["changes"][1]["path"]);
+    assert!(removed.plain().contains(r"dir-\xfe"));
+    assert!(removed.plain().contains(r"dir-\xff"));
+}
+
 #[cfg(unix)]
 #[test]
 fn scan_changes_count_hardlinked_data_once_without_assigning_it_to_a_racing_folder() {
