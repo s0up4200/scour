@@ -1184,6 +1184,61 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn scan_changes_ignore_intentional_privacy_skips_but_keep_the_last_complete_scan() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new("privacy-skip");
+    let compare = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_scour"))
+            .args(["--changes", "--json"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    fs::create_dir_all(home.path().join("Library/Mail")).unwrap();
+    let first = compare();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    fs::write(home.path().join("Library/Mail/private"), vec![1; 8192]).unwrap();
+    let next = compare();
+    assert!(next.status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&next.stdout).unwrap()["delta_bytes"], 0);
+    let unavailable = home.path().join("unavailable");
+    fs::create_dir(&unavailable).unwrap();
+    fs::set_permissions(&unavailable, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read_dir(&unavailable).is_err() {
+        fs::write(home.path().join("visible"), vec![1; 8192]).unwrap();
+        let failed = compare();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete scan"));
+        fs::set_permissions(&unavailable, fs::Permissions::from_mode(0o700)).unwrap();
+        let resumed = compare();
+        assert!(resumed.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert!(report["delta_bytes"].as_i64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn scan_changes_ignore_snapshot_storage_under_an_opaque_parent() {
+    use scour::changes::compare;
+    let home = TempDir::new("opaque-state");
+    let cache = home.path().join("node_modules");
+    let state = cache.join("state/scour");
+    let opts = ScanOptions { path: Some(home.path().into()), include_system: false };
+    compare(&opts, &state, false, 20).unwrap();
+    let next = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(next.delta_bytes, 0);
+    assert!(next.changes.is_empty());
+    fs::write(cache.join("sibling"), vec![1; 8192]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(growth.changes.len(), 1);
+    assert_eq!(growth.changes[0].path, Path::new("node_modules"));
+    assert!(growth.delta_bytes > 0);
+}
+
 #[test]
 fn scan_changes_reconcile_growth_removal_and_dry_runs_without_advancing_on_errors() {
     use scour::changes::compare;
