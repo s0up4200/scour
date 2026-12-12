@@ -290,6 +290,7 @@ fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
 
     for rel in [".codex/sessions", ".claude/projects", ".t3/scratch"] {
         let mut history = tree.clone();
+        history.home_path = tree.scan_path.clone();
         history.nodes[keep_id.0].path = history.home_path.join(rel);
         history.nodes[keep_id.0].verdict = Verdict::Llm;
         let result = delete_nodes(&mut history, &[keep_id], DeleteMode::Smart, true);
@@ -452,7 +453,9 @@ fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
     fs::write(tmp.path().join("item"), b"cache").unwrap();
     let mut tree = scan_path(tmp.path());
     let item = tree.node(tree.root).children[0];
-    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    tree.home_path = tree.scan_path.clone();
+    let mut xdg = XdgDirs::from_home(tree.home_path.clone());
+    xdg.cache = tree.home_path.join(".cache");
     for root in [&xdg.cache, &xdg.library_caches] {
         for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
             let path = root.join(name);
