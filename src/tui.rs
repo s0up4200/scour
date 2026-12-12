@@ -3338,6 +3338,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn snapshot_storage_inside_build_output_survives_bulk_and_direct_cleanup() {
+        let tmp = crate::testdir::TestDir::new("snapshot-lock");
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("node_modules/state/scour");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("snapshot.json"), b"baseline").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        app.opts.preferences.protect_snapshots(&state);
+        land_fresh_scan(&mut app, &news, &root);
+        assert!(app.tree.as_ref().unwrap().quick_clean.is_empty());
+        press(&mut app, KeyCode::Char('M'));
+        assert!(app.marked.is_empty());
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deleting.is_none());
+        assert!(flash_text(&app).contains("protected"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn preferences_limit_both_bulk_keys_and_remember_the_sort() {
         let tmp = crate::testdir::TestDir::new("prefs");
         let root = tmp.path().canonicalize().unwrap();
