@@ -447,6 +447,27 @@ fn parallel_delete_handles_symlinks_safely_and_supports_cancellation() {
 }
 
 #[test]
+fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
+    let tmp = TempDir::new("agent-caches");
+    fs::write(tmp.path().join("item"), b"cache").unwrap();
+    let mut tree = scan_path(tmp.path());
+    let item = tree.node(tree.root).children[0];
+    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    for root in [&xdg.cache, &xdg.library_caches] {
+        for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
+            let path = root.join(name);
+            let verdict = classify_path(&path, true, false, 1, 1, &xdg).verdict;
+            assert_eq!(verdict, Verdict::Llm);
+            tree.nodes[item.0].path = path.clone();
+            tree.nodes[item.0].verdict = verdict;
+            let plan = plan_delete(&tree, &[item], DeleteMode::Smart, true);
+            assert_eq!(plan.items[0].action, scour::delete::EffectiveAction::Trash, "{path:?}");
+            assert!(!is_bulk_mark_safe(&path, verdict, &xdg), "{path:?}");
+        }
+    }
+}
+
+#[test]
 fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
     let home = PathBuf::from("/fake/home/alice");
     let xdg = XdgDirs::from_home(home.clone());
