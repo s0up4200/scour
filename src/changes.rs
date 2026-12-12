@@ -9,12 +9,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     root: PathBuf,
     time: i64,
     sizes: BTreeMap<PathBuf, u64>,
+    shared_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -29,6 +31,7 @@ pub struct Report {
     pub previous: Option<i64>,
     pub current: i64,
     pub delta_bytes: i128,
+    pub shared_delta_bytes: Option<i128>,
     pub changes: Vec<Change>,
     pub saved: bool,
 }
@@ -51,6 +54,11 @@ impl Report {
             format::short_age(previous, self.current),
             signed(self.delta_bytes)
         );
+        match self.shared_delta_bytes {
+            Some(0) => {}
+            Some(delta) => out.push_str(&format!("\n{:>13}  Shared hard links", signed(delta))),
+            None => out.push_str("\nTotal only · previous snapshot grouped hard links by folder"),
+        }
         for change in &self.changes {
             let path = change.path.to_string_lossy();
             let name: String = path.chars().flat_map(char::escape_default).collect();
@@ -131,12 +139,16 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     if excluded.as_ref().is_some_and(|path| root.starts_with(path)) {
         return Err(io::Error::other("cannot compare the snapshot directory"));
     }
+    let progress = Arc::new(ScanProgress {
+        shared_bytes: Some(AtomicU64::new(0)),
+        ..ScanProgress::new()
+    });
     let tree = scan_excluding(
         &ScanOptions {
             path: Some(root.clone()),
             include_system: false,
         },
-        Arc::new(ScanProgress::new()),
+        Arc::clone(&progress),
         None,
         excluded.as_deref(),
     );
@@ -145,10 +157,21 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     }
     let mut sizes = BTreeMap::new();
     collect(&tree, tree.root, &mut sizes);
+    let shared = progress
+        .shared_bytes
+        .as_ref()
+        .unwrap()
+        .load(Ordering::Relaxed);
     let snapshot = Snapshot {
         root: root.clone(),
         time: tree.now_secs,
+        shared_bytes: Some(shared),
         sizes,
+    };
+    let shared_delta_bytes = match &old {
+        None => Some(0),
+        Some(s) if s.shared_bytes.is_none() && shared != 0 => None,
+        Some(s) => Some(i128::from(shared) - i128::from(s.shared_bytes.unwrap_or(0))),
     };
     let mut changes = Vec::new();
     let previous = old.map(|mut old| {
@@ -169,7 +192,11 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
         }
         old.time
     });
-    let delta_bytes = changes.iter().map(|c| c.delta_bytes).sum();
+    let delta_bytes = changes.iter().map(|c| c.delta_bytes).sum::<i128>()
+        + shared_delta_bytes.unwrap_or(i128::from(shared));
+    if shared_delta_bytes.is_none() {
+        changes.clear();
+    }
     changes.sort_by_key(|c| std::cmp::Reverse(c.delta_bytes.abs()));
     changes.truncate(top);
     if let Some(lock) = lock {
@@ -179,6 +206,7 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     Ok(Report {
         root,
         previous,
+        shared_delta_bytes,
         current: tree.now_secs,
         delta_bytes,
         changes,

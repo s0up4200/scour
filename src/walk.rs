@@ -478,8 +478,20 @@ impl<'a> Volume<'a> {
     }
 
     fn counts(&self, st: &EntryStat) -> bool {
-        (self.dev == 0 || st.dev == self.dev)
-            && (st.nlink <= 1 || st.ino == 0 || self.hardlinks.insert(st.dev, st.ino, st.mtime))
+        if self.dev != 0 && st.dev != self.dev {
+            return false;
+        }
+        if st.nlink <= 1 || st.ino == 0 {
+            return true;
+        }
+        if !self.hardlinks.insert(st.dev, st.ino, st.mtime) {
+            return false;
+        }
+        if let Some(shared) = &self.progress.shared_bytes {
+            shared.fetch_add(st.size, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     fn counted_link_mtime(&self, kind: Kind, ino: u64) -> Option<i64> {
