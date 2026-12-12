@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod changes;
 pub mod classify;
 pub mod delete;
 pub mod disk;

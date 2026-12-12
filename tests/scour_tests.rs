@@ -1186,3 +1186,222 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
         assert!(Preferences::load(&config, &home).is_err(), "{bad}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_changes_preserve_distinct_raw_folder_names_and_scan_roots() {
+    use scour::changes::compare;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let home = TempDir::new("raw-paths");
+    let root = home.path().join(OsStr::from_bytes(b"root-\xff"));
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    let names: Vec<_> = (0x80..=0xff)
+        .map(|byte| OsStr::from_bytes(&[b'd', b'i', b'r', b'-', byte]).to_owned())
+        .collect();
+    for name in names
+        .iter()
+        .map(|name| name.as_os_str())
+        .chain([OsStr::new("dir-�")])
+    {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), vec![1; 8192]).unwrap();
+    }
+    let first = compare(&opts, &state, false, 20).unwrap();
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(
+        json["root"],
+        serde_json::to_value(first.root.as_os_str()).unwrap()
+    );
+    assert!(
+        compare(&opts, &state, false, 20)
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    for name in &names {
+        fs::remove_dir_all(root.join(name)).unwrap();
+    }
+    let removed = compare(&opts, &state, false, names.len()).unwrap();
+    assert_eq!(removed.changes.len(), names.len());
+    for name in &names {
+        assert!(
+            removed
+                .changes
+                .iter()
+                .any(|change| change.path == Path::new(name) && change.delta_bytes < 0)
+        );
+    }
+    let json = serde_json::to_value(&removed).unwrap();
+    assert_ne!(json["changes"][0]["path"], json["changes"][1]["path"]);
+    assert!(removed.plain().contains(r"dir-\xfe"));
+    assert!(removed.plain().contains(r"dir-\xff"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_changes_count_hardlinked_data_once_without_assigning_it_to_a_racing_folder() {
+    use scour::changes::compare;
+    let home = TempDir::new("shared");
+    let root = home.path().join("projects");
+    let state = home.path().join("state");
+    let opts = ScanOptions {
+        path: Some(root.clone()),
+        include_system: false,
+    };
+    for folder in ["a", "b", "node_modules"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    compare(&opts, &state, false, 20).unwrap();
+    let original = root.join("a/file");
+    fs::write(&original, vec![1; 32768]).unwrap();
+    fs::hard_link(&original, root.join("b/link")).unwrap();
+    fs::hard_link(&original, root.join("node_modules/link")).unwrap();
+    let added = compare(&opts, &state, false, 20).unwrap();
+    let bytes = allocated_bytes(&original);
+    assert_eq!(added.delta_bytes, i128::from(bytes));
+    assert!(added.changes.is_empty());
+    assert_eq!(added.shared_delta_bytes, Some(i128::from(bytes)));
+    assert!(added.plain().contains("Shared hard links"));
+    let normal = scan_path(&root);
+    assert_eq!(normal.node(normal.root).size, bytes);
+    for _ in 0..8 {
+        let same = compare(&opts, &state, false, 20).unwrap();
+        assert_eq!(same.delta_bytes, 0);
+        assert!(same.changes.is_empty());
+    }
+    fs::write(&original, vec![2; 131072]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(
+        growth.delta_bytes,
+        i128::from(allocated_bytes(&original)) - i128::from(bytes)
+    );
+    assert!(growth.changes.is_empty());
+    assert_eq!(growth.shared_delta_bytes, Some(growth.delta_bytes));
+    let path = fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("shared_bytes");
+    legacy["sizes"]["a"] = bytes.into();
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let migrated = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(migrated.delta_bytes, growth.delta_bytes);
+    assert_eq!(migrated.shared_delta_bytes, None);
+    assert!(migrated.changes.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_changes_ignore_intentional_privacy_skips_but_keep_the_last_complete_scan() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new("privacy-skip");
+    let compare = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_scour"))
+            .args(["--changes", "--json"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    fs::create_dir_all(home.path().join("Library/Mail")).unwrap();
+    let first = compare();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    fs::write(home.path().join("Library/Mail/private"), vec![1; 8192]).unwrap();
+    let next = compare();
+    assert!(next.status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&next.stdout).unwrap()["delta_bytes"], 0);
+    let unavailable = home.path().join("unavailable");
+    fs::create_dir(&unavailable).unwrap();
+    fs::set_permissions(&unavailable, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read_dir(&unavailable).is_err() {
+        fs::write(home.path().join("visible"), vec![1; 8192]).unwrap();
+        let failed = compare();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete scan"));
+        fs::set_permissions(&unavailable, fs::Permissions::from_mode(0o700)).unwrap();
+        let resumed = compare();
+        assert!(resumed.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert!(report["delta_bytes"].as_i64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn scan_changes_ignore_snapshot_storage_under_an_opaque_parent() {
+    use scour::changes::compare;
+    let home = TempDir::new("opaque-state");
+    let cache = home.path().join("node_modules");
+    let state = cache.join("state/scour");
+    let opts = ScanOptions { path: Some(home.path().into()), include_system: false };
+    compare(&opts, &state, false, 20).unwrap();
+    let next = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(next.delta_bytes, 0);
+    assert!(next.changes.is_empty());
+    fs::write(cache.join("sibling"), vec![1; 8192]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(growth.changes.len(), 1);
+    assert_eq!(growth.changes[0].path, Path::new("node_modules"));
+    assert!(growth.delta_bytes > 0);
+}
+
+#[test]
+fn scan_changes_reconcile_growth_removal_and_dry_runs_without_advancing_on_errors() {
+    use scour::changes::compare;
+    let tmp = TempDir::new("changes");
+    let root = tmp.path().join("projects");
+    let state = tmp.path().join("state");
+    for name in ["repo", "gone", ".cache/clang", ".t3/worktrees"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("file"), vec![1; 8192]).unwrap();
+    }
+    let opts = ScanOptions { path: Some(root.clone()), include_system: false };
+    let first = compare(&opts, &state, false, 20).unwrap();
+    assert!(first.previous.is_none());
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    fs::write(root.join(".cache/clang/file"), vec![1; 131072]).unwrap();
+    fs::write(root.join("repo/new"), vec![1; 32768]).unwrap();
+    let preview = compare(&opts, &state, true, 1).unwrap();
+    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(preview.changes[0].path, Path::new(".cache/clang"));
+    let next = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(next.delta_bytes, preview.delta_bytes);
+    assert_eq!(next.changes.len(), 3);
+    assert_eq!(next.changes.iter().map(|c| c.delta_bytes).sum::<i128>(), next.delta_bytes);
+    assert!(next.changes.iter().any(|c| c.path == Path::new("gone") && c.delta_bytes < 0));
+    assert!(compare(&opts, &state, false, 20).unwrap().changes.is_empty());
+    let file = fs::read_dir(&state).unwrap().flatten().map(|e| e.path())
+        .find(|f| f.extension().is_some_and(|x| x == "json")).unwrap();
+    fs::write(&file, b"{").unwrap();
+    assert!(compare(&opts, &state, false, 20).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"{");
+}
+
+#[test]
+fn scan_changes_total_matches_disk_usage_delta_over_many_snapshots() {
+    use scour::changes::compare;
+    let tmp = TempDir::new("change-series");
+    let root = tmp.path();
+    let state = root.join(".local/state/scour");
+    let opts = ScanOptions { path: Some(root.into()), include_system: false };
+    let mut previous = 0i128;
+    compare(&opts, &state, false, 20).unwrap();
+    for i in 1..=32 {
+        let dir = root.join(format!(".cache/{}", i % 7));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![1; ((i * 13) % 17) * 4096]).unwrap();
+        let tree = scan_path(root);
+        let now = i128::from(tree.node(tree.find(&root.join(".cache")).unwrap()).size);
+        let report = compare(&opts, &state, false, i % 3).unwrap();
+        assert_eq!(report.delta_bytes, now - previous, "step {i}");
+        previous = now;
+    }
+}
