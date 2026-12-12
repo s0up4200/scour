@@ -20,6 +20,7 @@ fn meta_mtime(meta: &fs::Metadata) -> i64 {
 }
 
 struct Walk<'a> {
+    exclude: Option<&'a Path>,
     xdg: &'a XdgDirs,
     sink: &'a NodeSink,
     progress: &'a ScanProgress,
@@ -34,6 +35,9 @@ impl Walk<'_> {
         parent: usize,
         depth: usize,
     ) {
+        if self.exclude == Some(&path) {
+            return;
+        }
         let progress = self.progress;
         let mut node = RawNode::placeholder(id, parent, path_display_name(&path), path, true);
         if progress.is_cancelled() {
@@ -55,7 +59,9 @@ impl Walk<'_> {
             node.file_count = 1;
             return self.sink.push(node);
         }
-        if depth > 0 && is_opaque_fast_sum(&node.path, self.xdg) {
+        if depth > 0 && is_opaque_fast_sum(&node.path, self.xdg)
+            && !self.exclude.is_some_and(|path| path.starts_with(&node.path))
+        {
             let total = Arc::new(SumAcc::default());
             node.summarize_into(&total);
             let path = node.path.clone();
@@ -155,8 +161,10 @@ pub(crate) fn scan(
     root_id: usize,
     progress: &ScanProgress,
     _include_system: bool,
+    exclude: Option<&Path>,
 ) -> Vec<SystemHint> {
     let walk = Walk {
+        exclude,
         xdg,
         sink,
         progress,
@@ -180,6 +188,7 @@ pub(crate) fn expand(
     let xdg = XdgDirs::from_home(PathBuf::new());
     let progress = ScanProgress::new();
     let walk = Walk {
+        exclude: None,
         xdg: &xdg,
         sink,
         progress: &progress,

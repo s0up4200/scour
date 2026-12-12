@@ -1,7 +1,7 @@
 use crate::format;
 use crate::model::{DirTree, NodeId, ScanProgress};
 use crate::preferences::write_private;
-use crate::scanner::{ScanOptions, scan};
+use crate::scanner::{ScanOptions, scan_excluding};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -63,11 +63,8 @@ impl Report {
     }
 }
 
-fn collect(tree: &DirTree, id: NodeId, state: &Path, sizes: &mut BTreeMap<PathBuf, u64>) {
+fn collect(tree: &DirTree, id: NodeId, sizes: &mut BTreeMap<PathBuf, u64>) {
     let n = tree.node(id);
-    if n.path.starts_with(state) {
-        return;
-    }
     let rel = n.path.strip_prefix(&tree.scan_path).unwrap();
     let mut bytes = n.size;
     if id == tree.root
@@ -80,13 +77,9 @@ fn collect(tree: &DirTree, id: NodeId, state: &Path, sizes: &mut BTreeMap<PathBu
             let node = tree.node(child);
             if node.is_dir {
                 bytes = bytes.saturating_sub(node.size);
-                collect(tree, child, state, sizes);
+                collect(tree, child, sizes);
             }
         }
-    } else if state.starts_with(&n.path)
-        && let Some(s) = tree.find(state)
-    {
-        bytes = bytes.saturating_sub(tree.node(s).size);
     }
     if bytes != 0 {
         let key = if id == tree.root {
@@ -110,7 +103,7 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     let mut key = DefaultHasher::new();
     root.hash(&mut key);
     let path = state.join(format!("snapshot-{:016x}.json", key.finish()));
-    let _lock = if dry_run {
+    let lock = if dry_run {
         None
     } else {
         fs::create_dir_all(state)?;
@@ -130,23 +123,28 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     if old.as_ref().is_some_and(|s| s.root != root) {
         return Err(io::Error::other("snapshot belongs to another scan path"));
     }
-    let tree = scan(
+    let excluded = match state.canonicalize() {
+        Ok(path) => Some(path),
+        Err(e) if dry_run && e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if excluded.as_ref().is_some_and(|path| root.starts_with(path)) {
+        return Err(io::Error::other("cannot compare the snapshot directory"));
+    }
+    let tree = scan_excluding(
         &ScanOptions {
             path: Some(root.clone()),
             include_system: false,
         },
         Arc::new(ScanProgress::new()),
+        None,
+        excluded.as_deref(),
     );
     if tree.skipped_entries > 0 || !tree.node(tree.root).is_dir {
         return Err(io::Error::other("incomplete scan, snapshot unchanged"));
     }
     let mut sizes = BTreeMap::new();
-    collect(
-        &tree,
-        tree.root,
-        &state.canonicalize().unwrap_or_else(|_| state.to_owned()),
-        &mut sizes,
-    );
+    collect(&tree, tree.root, &mut sizes);
     let snapshot = Snapshot {
         root: root.clone(),
         time: tree.now_secs,
@@ -174,8 +172,9 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
     let delta_bytes = changes.iter().map(|c| c.delta_bytes).sum();
     changes.sort_by_key(|c| std::cmp::Reverse(c.delta_bytes.abs()));
     changes.truncate(top);
-    if !dry_run {
+    if let Some(lock) = lock {
         write_private(&path, &serde_json::to_vec(&snapshot)?)?;
+        lock.unlock()?;
     }
     Ok(Report {
         root,

@@ -26,10 +26,29 @@ pub struct Preferences {
     sort_path: PathBuf,
 }
 
+pub fn snapshot_dir(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("scour")
+}
+
 impl Preferences {
+    pub(crate) fn protect_snapshots(&mut self, state: &Path) {
+        if let Ok(real) = state.canonicalize() {
+            if real != state {
+                self.exclude.push(state.to_owned());
+            }
+            self.exclude.push(real);
+        }
+    }
+
     pub fn detect() -> io::Result<Self> {
         let dirs = XdgDirs::detect();
-        Self::load(&dirs.config.join("scour/config.toml"), &dirs.home)
+        let mut prefs = Self::load(&dirs.config.join("scour/config.toml"), &dirs.home)?;
+        prefs.protect_snapshots(&snapshot_dir(&dirs.home));
+        Ok(prefs)
     }
 
     pub fn load(config: &Path, home: &Path) -> io::Result<Self> {
@@ -52,10 +71,20 @@ impl Preferences {
                     "Use absolute paths or ~/ paths without .. in exclude",
                 ));
             }
-            if let Ok(real) = path.canonicalize()
-                && real != path
-            {
-                prefs.exclude.push(real);
+            for ancestor in path.ancestors() {
+                let real = match ancestor.canonicalize() {
+                    Ok(real) => real,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.is_symlink() => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if real != ancestor {
+                    prefs
+                        .exclude
+                        .push(real.join(path.strip_prefix(ancestor).unwrap()));
+                }
+                break;
             }
             prefs.exclude.push(path);
         }
