@@ -52,10 +52,20 @@ impl Preferences {
                     "Use absolute paths or ~/ paths without .. in exclude",
                 ));
             }
-            if let Ok(real) = path.canonicalize()
-                && real != path
-            {
-                prefs.exclude.push(real);
+            for ancestor in path.ancestors() {
+                let real = match ancestor.canonicalize() {
+                    Ok(real) => real,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.is_symlink() => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if real != ancestor {
+                    prefs
+                        .exclude
+                        .push(real.join(path.strip_prefix(ancestor).unwrap()));
+                }
+                break;
             }
             prefs.exclude.push(path);
         }

@@ -1130,6 +1130,29 @@ mod generated_trees {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_preferences_lock_real_parents_of_missing_paths_under_symlinks() {
+    use scour::preferences::Preferences;
+    let tmp = TempDir::new("missing-exclusion");
+    let home = tmp.path().canonicalize().unwrap();
+    let modules = home.join("node_modules");
+    fs::create_dir(&modules).unwrap();
+    fs::write(modules.join("other"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&modules, home.join("alias")).unwrap();
+    let config = home.join("config.toml");
+    fs::write(&config, "exclude = ['~/alias/not-yet/keep']").unwrap();
+    let mut tree = scan_path(&home);
+    let id = tree.find(&modules).unwrap();
+    assert!(tree.quick_clean.contains(&id));
+    tree.apply_preferences(Preferences::load(&config, &home).unwrap());
+    assert!(!tree.quick_clean.contains(&id));
+    assert!(plan_delete(&tree, &[id], DeleteMode::Permanent, false).items.is_empty());
+    expand_summarized_node(&mut tree, id);
+    let other = tree.find(&modules.join("other")).unwrap();
+    assert_eq!(plan_delete(&tree, &[other], DeleteMode::Smart, false).items.len(), 1);
+}
+
 #[test]
 fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
     use scour::preferences::Preferences;
