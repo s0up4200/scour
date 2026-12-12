@@ -1,4 +1,4 @@
-use crate::classify::is_protected;
+use crate::classify::{is_bulk_mark_safe, is_protected};
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::model::{DirTree, DiskStats, NodeId};
 use rayon::prelude::*;
@@ -48,7 +48,9 @@ pub struct DeleteSummary {
     pub deleted_count: usize,
     pub trashed_count: usize,
     pub permanent_count: usize,
-    pub freed_bytes: u64,
+    pub permanent_bytes: u64,
+    pub trashed_bytes: u64,
+    pub free_space_change: Option<i128>,
     pub protected_skipped: usize,
     pub files_removed: u64,
     pub cancelled: bool,
@@ -80,6 +82,7 @@ pub struct DeleteBatchOutcome {
     pub cancelled: bool,
     pub errors: Vec<String>,
     pub dry_run: bool,
+    pub previous_disk: Option<DiskStats>,
     pub updated_disk: Option<DiskStats>,
 }
 
@@ -271,11 +274,18 @@ fn is_btrfs_path(_path: &Path) -> bool {
 }
 
 pub fn effective_action(tree: &DirTree, id: NodeId, mode: DeleteMode) -> EffectiveAction {
+    action_for(tree.node(id), mode, &XdgDirs::from_home(tree.home_path.clone()))
+}
+
+fn action_for(n: &crate::model::Node, mode: DeleteMode, xdg: &XdgDirs) -> EffectiveAction {
     match mode {
         DeleteMode::Permanent => EffectiveAction::Permanent,
         DeleteMode::Trash => EffectiveAction::Trash,
         DeleteMode::Smart => {
-            if tree.node(id).verdict.prefers_permanent_delete() {
+            if is_bulk_mark_safe(&n.path, n.verdict, xdg)
+                || n.path.starts_with(&xdg.trash_files)
+                || n.path.starts_with(&xdg.mac_trash)
+            {
                 EffectiveAction::Permanent
             } else {
                 EffectiveAction::Trash
@@ -334,7 +344,7 @@ pub fn plan_delete(tree: &DirTree, ids: &[NodeId], mode: DeleteMode, dry_run: bo
             id,
             path: n.path.clone(),
             display_name: n.name.clone(),
-            action: effective_action(tree, id, mode),
+            action: action_for(n, mode, &xdg),
         });
     }
     plan
@@ -348,6 +358,7 @@ pub fn execute_delete_plan(plan: &DeletePlan, progress: &DeleteProgress) -> Dele
         cancelled: false,
         errors: Vec::new(),
         dry_run: plan.dry_run,
+        previous_disk: None,
         updated_disk: None,
     };
 
@@ -370,6 +381,7 @@ pub fn execute_delete_plan(plan: &DeletePlan, progress: &DeleteProgress) -> Dele
         return outcome;
     }
 
+    outcome.previous_disk = Some(query_disk_stats(&plan.scan_path));
     let pool = if is_btrfs_path(&plan.scan_path) {
         btrfs_delete_pool()
     } else {
@@ -449,21 +461,29 @@ pub fn apply_delete_outcome(tree: &mut DirTree, outcome: DeleteBatchOutcome) -> 
     for (id, action) in outcome.succeeded {
         let bytes = tree.mark_node_deleted(id);
         summary.deleted_count += 1;
-        summary.freed_bytes = summary.freed_bytes.saturating_add(bytes);
         match action {
-            EffectiveAction::Permanent => summary.permanent_count += 1,
-            EffectiveAction::Trash => summary.trashed_count += 1,
+            EffectiveAction::Permanent => {
+                summary.permanent_count += 1;
+                summary.permanent_bytes = summary.permanent_bytes.saturating_add(bytes);
+            }
+            EffectiveAction::Trash => {
+                summary.trashed_count += 1;
+                summary.trashed_bytes = summary.trashed_bytes.saturating_add(bytes);
+            }
         }
     }
 
-    if let Some(disk) = outcome.updated_disk {
+    if let Some(disk) = outcome.updated_disk.filter(|d| d.total_bytes > 0) {
+        if let Some(before) = outcome.previous_disk.filter(|d| d.total_bytes == disk.total_bytes) {
+            summary.free_space_change = Some(i128::from(disk.available_bytes) - i128::from(before.available_bytes));
+        }
         tree.disk = disk;
     } else if summary.dry_run && summary.permanent_count > 0 {
-        tree.disk.used_bytes = tree.disk.used_bytes.saturating_sub(summary.freed_bytes);
+        tree.disk.used_bytes = tree.disk.used_bytes.saturating_sub(summary.permanent_bytes);
         tree.disk.available_bytes = tree
             .disk
             .available_bytes
-            .saturating_add(summary.freed_bytes);
+            .saturating_add(summary.permanent_bytes);
     }
 
     summary

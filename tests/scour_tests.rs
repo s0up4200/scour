@@ -97,13 +97,13 @@ fn llm_and_cache_classification_protects_credentials() {
         let c = classify_path(&p, true, false, now, now, &xdg);
         assert_eq!(c.verdict, Verdict::Llm, "expected Llm for {rel}");
         assert!(c.verdict.is_deletable(), "expected deletable for {rel}");
-        assert!(c.verdict.prefers_permanent_delete(), "expected permanent default for {rel}");
+        assert_eq!(is_bulk_mark_safe(&p, c.verdict, &xdg), matches!(rel, ".cache/claude-cli-nodejs" | ".cache/huggingface" | ".cache/ms-playwright" | ".t3/caches"), "{rel}");
     }
 
     let wt = classify_path(&home.join(".t3/worktrees"), true, false, now, now, &xdg);
     assert_eq!(wt.verdict, Verdict::Unused);
     assert!(!wt.verdict.is_reclaimable());
-    assert!(!wt.verdict.prefers_permanent_delete());
+
 
     let cache_cases = [
         ".cache/go-build",
@@ -267,7 +267,7 @@ fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
 
     let empty_res = delete_nodes(&mut tree, &[], DeleteMode::Permanent, false);
     assert_eq!(empty_res.deleted_count, 0);
-    assert_eq!(empty_res.freed_bytes, 0);
+    assert_eq!(empty_res.permanent_bytes, 0);
 
     let mut dry_tree = tree.clone();
     let original_root = dry_tree.node(dry_tree.root).size;
@@ -276,14 +276,34 @@ fn delete_engine_collapses_nested_respects_dry_run_and_updates_tree() {
 
     let dry_res = delete_nodes(&mut dry_tree, &[nm_id, pkg_id], DeleteMode::Smart, true);
     assert_eq!(dry_res.deleted_count, 1);
-    assert_eq!(dry_res.freed_bytes, nm_size);
+    assert_eq!(dry_res.permanent_bytes, nm_size);
     assert!(cache_dir.exists(), "dry-run must not delete files on disk");
     assert_eq!(dry_tree.node(dry_tree.root).size, original_root - nm_size);
+
+    let mut mixed = tree.clone();
+    let result = delete_nodes(&mut mixed, &[nm_id, keep_id], DeleteMode::Smart, true);
+    assert_eq!(result.permanent_bytes, nm_size);
+    assert_eq!(result.trashed_bytes, keep_size);
+    assert_eq!(result.free_space_change, None);
+    assert_eq!(mixed.disk.available_bytes, tree.disk.available_bytes + nm_size);
+    assert!(keep_file.exists());
+
+    for rel in [".codex/sessions", ".claude/projects", ".t3/scratch"] {
+        let mut history = tree.clone();
+        history.home_path = tree.scan_path.clone();
+        history.nodes[keep_id.0].path = history.home_path.join(rel);
+        history.nodes[keep_id.0].verdict = Verdict::Llm;
+        let result = delete_nodes(&mut history, &[keep_id], DeleteMode::Smart, true);
+        assert_eq!(result.trashed_bytes, keep_size, "{rel}");
+        assert_eq!(result.permanent_bytes, 0);
+        assert_eq!(history.disk.available_bytes, tree.disk.available_bytes);
+    }
 
     let real_res = delete_nodes(&mut tree, &[nm_id, pkg_id], DeleteMode::Smart, false);
     assert_eq!(real_res.deleted_count, 1);
     assert_eq!(real_res.permanent_count, 1);
-    assert_eq!(real_res.freed_bytes, nm_size);
+    assert_eq!(real_res.permanent_bytes, nm_size);
+    assert!(real_res.free_space_change.is_some());
     assert!(!cache_dir.exists(), "real delete must remove directory");
     assert!(keep_file.exists(), "unmarked sibling must stay intact");
     assert_eq!(tree.node(tree.root).size, keep_size);
@@ -428,12 +448,35 @@ fn parallel_delete_handles_symlinks_safely_and_supports_cancellation() {
 }
 
 #[test]
+fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
+    let tmp = TempDir::new("agent-caches");
+    fs::write(tmp.path().join("item"), b"cache").unwrap();
+    let mut tree = scan_path(tmp.path());
+    let item = tree.node(tree.root).children[0];
+    tree.home_path = tree.scan_path.clone();
+    let mut xdg = XdgDirs::from_home(tree.home_path.clone());
+    xdg.cache = tree.home_path.join(".cache");
+    for root in [&xdg.cache, &xdg.library_caches] {
+        for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
+            let path = root.join(name);
+            let verdict = classify_path(&path, true, false, 1, 1, &xdg).verdict;
+            assert_eq!(verdict, Verdict::Llm);
+            tree.nodes[item.0].path = path.clone();
+            tree.nodes[item.0].verdict = verdict;
+            let plan = plan_delete(&tree, &[item], DeleteMode::Smart, true);
+            assert_eq!(plan.items[0].action, scour::delete::EffectiveAction::Trash, "{path:?}");
+            assert!(!is_bulk_mark_safe(&path, verdict, &xdg), "{path:?}");
+        }
+    }
+}
+
+#[test]
 fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
     let home = PathBuf::from("/fake/home/alice");
     let xdg = XdgDirs::from_home(home.clone());
 
     assert!(is_bulk_mark_safe(&home.join(".cache/go-build"), Verdict::Cache, &xdg));
-    assert!(is_bulk_mark_safe(&home.join(".cache/agent-scratch"), Verdict::Llm, &xdg));
+    assert!(!is_bulk_mark_safe(&home.join(".cache/agent-scratch"), Verdict::Llm, &xdg));
     assert!(is_bulk_mark_safe(&home.join(".t3/caches"), Verdict::Llm, &xdg));
     assert!(is_bulk_mark_safe(&home.join("repo/node_modules"), Verdict::Junk, &xdg));
 
@@ -557,7 +600,7 @@ fn macos_paths_classification_locks_and_tcc_skips() {
         let p = home.join(rel);
         let c = classify_path(&p, true, false, now, now, &xdg);
         assert_eq!(c.verdict, expected, "unexpected verdict for {rel}");
-        assert!(is_bulk_mark_safe(&p, c.verdict, &xdg));
+        assert_eq!(is_bulk_mark_safe(&p, c.verdict, &xdg), !rel.starts_with(".Trash"));
     }
 
     let vm = classify_path(

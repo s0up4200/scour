@@ -293,15 +293,29 @@ const DEV_HOME_DIRS: &[&str] = &[
 const INSTALLER_EXTS: &[&str] = &["dmg", "pkg", "mpkg", "iso", "xip", "deb", "rpm", "msi", "appimage"];
 const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz", "zst"];
 
+fn is_agent_scratch(name: &str) -> bool {
+    name.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+}
+
 pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
-    if !verdict.is_deletable() || is_protected(path, xdg) {
+    if !verdict.is_reclaimable()
+        || path.starts_with(&xdg.trash_files)
+        || path.starts_with(&xdg.mac_trash)
+        || is_protected(path, xdg)
+    {
         return false;
     }
     match verdict {
-        Verdict::Cache | Verdict::Junk => true,
+        Verdict::Cache => true,
+        Verdict::Junk => !path.extension().and_then(|s| s.to_str())
+            .is_some_and(|ext| INSTALLER_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))),
         Verdict::Llm => {
-            if path.starts_with(&xdg.cache) || path.starts_with(&xdg.library_caches) {
-                return true;
+            for root in [&xdg.cache, &xdg.library_caches] {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    return rel.components().next().is_some_and(|first| {
+                        !is_agent_scratch(&first.as_os_str().to_string_lossy())
+                    });
+                }
             }
             if let Ok(rel) = path.strip_prefix(&xdg.home) {
                 let s = rel.to_string_lossy();
@@ -922,10 +936,10 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
         if let Ok(rel) = path.strip_prefix(cache_root) {
             let first = rel.components().next()?.as_os_str().to_string_lossy();
             let lower = first.to_ascii_lowercase();
-            if lower.starts_with("agent-scratch") || lower.starts_with("agent-") {
+            if is_agent_scratch(&first) {
                 return Some(Classification {
                     verdict: Verdict::Llm,
-                    reason: "agent scratch & logs · safe to delete".to_string(),
+                    reason: "agent scratch & logs · review before deleting".to_string(),
                 });
             }
             if lower.starts_with("claude-") {
@@ -1080,7 +1094,7 @@ fn classify_llm(path: &Path, is_dir: bool, xdg: &XdgDirs) -> Option<Classificati
         {
             return Some(Classification {
                 verdict: Verdict::Llm,
-                reason: "Codex sessions, logs or cache · safe to prune".to_string(),
+                reason: "Codex sessions, logs or cache".to_string(),
             });
         }
     }

@@ -57,7 +57,7 @@ impl Category {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Category::QuickClean => "Safe LLM leftovers, caches & build junk",
+            Category::QuickClean => "Caches & build output",
             Category::Llm => "Agent scratch, sessions, models & LLM caches",
             Category::Caches => "App, package manager & browser caches",
             Category::Dev => "Toolchains, cargo, go & build outputs",
@@ -101,10 +101,6 @@ impl Verdict {
 
     pub fn is_deletable(self) -> bool {
         !matches!(self, Verdict::System | Verdict::Protected)
-    }
-
-    pub fn prefers_permanent_delete(self) -> bool {
-        matches!(self, Verdict::Llm | Verdict::Cache | Verdict::Junk)
     }
 }
 
