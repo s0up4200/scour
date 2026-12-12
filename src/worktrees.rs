@@ -26,10 +26,10 @@ fn git(path: &Path, args: &[&str]) -> io::Result<(Option<i32>, Vec<u8>)> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "--no-optional-locks",
-            "--no-lazy-fetch",
             "-c",
             "core.fsmonitor=false",
             "-c",

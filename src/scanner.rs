@@ -285,6 +285,15 @@ pub fn scan_live(
     progress: Arc<ScanProgress>,
     live: Option<LiveUpdates<'_>>,
 ) -> DirTree {
+    scan_excluding(opts, progress, live, None)
+}
+
+pub(crate) fn scan_excluding(
+    opts: &ScanOptions,
+    progress: Arc<ScanProgress>,
+    live: Option<LiveUpdates<'_>>,
+    exclude: Option<&Path>,
+) -> DirTree {
     let xdg = XdgDirs::detect();
     let target = ScanTarget::of(opts, &xdg);
     let sink = NodeSink::starting_at(0);
@@ -320,6 +329,7 @@ pub fn scan_live(
             scanned.root.0,
             &progress,
             target.include_system,
+            exclude,
         );
         over.store(true, Ordering::Relaxed);
         drop(finished);
@@ -1062,12 +1072,12 @@ mod tests {
 
         let fd_sink = NodeSink::starting_at(0);
         let fd_root = fd_sink.reserve_ids(1);
-        crate::walk::scan(root, &xdg, &fd_sink, fd_root, &ScanProgress::new(), false);
+        crate::walk::scan(root, &xdg, &fd_sink, fd_root, &ScanProgress::new(), false, None);
         let fd_shape = shape(assemble(fd_sink, &xdg, 0));
 
         let std_sink = NodeSink::starting_at(0);
         let std_root = std_sink.reserve_ids(1);
-        crate::walk_std::scan(root, &xdg, &std_sink, std_root, &ScanProgress::new(), false);
+        crate::walk_std::scan(root, &xdg, &std_sink, std_root, &ScanProgress::new(), false, None);
         let std_shape = shape(assemble(std_sink, &xdg, 0));
 
         assert_eq!(fd_shape[root], (34, false));

@@ -634,16 +634,19 @@ impl App {
         self.flash.as_ref().filter(|f| Instant::now() < f.until)
     }
 
+    fn review_targets(&self, tree: &DirTree) -> Vec<NodeId> {
+        self.marked
+            .keys()
+            .copied()
+            .filter(|&id| !tree.node(id).deleted && !self.is_in_flight(tree, id))
+            .collect()
+    }
+
     fn marked_stats(&self) -> (usize, u64) {
         let Some(tree) = &self.tree else {
             return (0, 0);
         };
-        let ids: Vec<NodeId> = self
-            .marked
-            .keys()
-            .copied()
-            .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
-            .collect();
+        let ids = self.review_targets(tree);
         let collapsed = collapse_nested(tree, &ids);
         let bytes: u64 = collapsed.iter().map(|&id| tree.node(id).size).sum();
         (collapsed.len(), bytes)
@@ -950,7 +953,11 @@ impl App {
                 plan.items.retain(|row| !excluded.contains(&row.id));
                 self.marked.clear();
                 if let Overlay::ConfirmBatch { plan, .. } = std::mem::replace(&mut self.overlay, Overlay::None) {
-                    self.start_delete(plan, None);
+                    if plan.items.is_empty() {
+                        self.set_flash("All items skipped · nothing deleted".into(), false, Duration::from_secs(3));
+                    } else {
+                        self.start_delete(plan, None);
+                    }
                 }
             }
             _ => {}
@@ -1127,12 +1134,7 @@ impl App {
         let Some(tree) = &self.tree else {
             return;
         };
-        let ids: Vec<NodeId> = self
-            .marked
-            .keys()
-            .copied()
-            .filter(|&id| !tree.node(id).deleted && !self.in_flight_delete.contains(&id))
-            .collect();
+        let ids = self.review_targets(tree);
         let plan = plan_delete(tree, &ids, DeleteMode::Smart, self.opts.dry_run);
         if plan.items.is_empty() {
             self.set_flash(
@@ -3258,6 +3260,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn review_skips_children_of_a_folder_being_deleted() {
+        let tmp = crate::testdir::TestDir::new("review-in-flight");
+        std::fs::create_dir(tmp.path().join("parent")).unwrap();
+        std::fs::write(tmp.path().join("parent/child"), b"item").unwrap();
+        for direct in [true, false] {
+            let mut app = app_showing(tmp.path());
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('m'));
+            assert_eq!(app.marked_stats().0, 1);
+            press(&mut app, KeyCode::Left);
+            if direct {
+                press(&mut app, KeyCode::Char('D'));
+            } else {
+                press(&mut app, KeyCode::Char('m'));
+                press(&mut app, KeyCode::Char('x'));
+                press(&mut app, KeyCode::Enter);
+            }
+            assert!(app.deleting.is_some());
+            press(&mut app, KeyCode::Char('x'));
+            assert!(matches!(app.overlay, Overlay::None));
+            assert_eq!(app.marked_stats(), (0, 0));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_skipping_every_row_unmarks_with_feedback() {
+        let tmp = crate::testdir::TestDir::new("review-empty");
+        std::fs::write(tmp.path().join("keep"), b"item").unwrap();
+        let mut app = app_showing(tmp.path());
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.deleting.is_none() && app.marked.is_empty());
+        assert_eq!(flash_text(&app), "All items skipped · nothing deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn review_reaches_the_last_row_and_executes_only_included_actions() {
         let tmp = crate::testdir::TestDir::new("review");
         for i in 1..=35 {
@@ -3292,6 +3334,25 @@ mod tests {
         let smallest = app.tree.as_ref().unwrap().nodes.iter().find(|n| n.name == "row-01").unwrap();
         assert!(flash_text(&app).contains(&format!("Deleted {} · Trashed", format::bytes(smallest.size))));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 35);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_storage_inside_build_output_survives_bulk_and_direct_cleanup() {
+        let tmp = crate::testdir::TestDir::new("snapshot-lock");
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("node_modules/state/scour");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("snapshot.json"), b"baseline").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        app.opts.preferences.protect_snapshots(&state);
+        land_fresh_scan(&mut app, &news, &root);
+        assert!(app.tree.as_ref().unwrap().quick_clean.is_empty());
+        press(&mut app, KeyCode::Char('M'));
+        assert!(app.marked.is_empty());
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deleting.is_none());
+        assert!(flash_text(&app).contains("protected"));
     }
 
     #[cfg(unix)]

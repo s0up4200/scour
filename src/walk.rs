@@ -1023,6 +1023,7 @@ impl<'a> Listing<'a> {
 }
 
 struct Tree<'a> {
+    exclude: Option<&'a Path>,
     volume: Volume<'a>,
     xdg: &'a XdgDirs,
     library_logs: PathBuf,
@@ -1115,8 +1116,10 @@ impl<'a> Tree<'a> {
             parent.path.join(OsStr::from_bytes(name)),
             true,
         );
+        if self.exclude == Some(&node.path) {
+            return;
+        }
         if is_tcc_skip_dir(&node.path, self.xdg) {
-            volume.record(0, 0, 0, 1);
             node.summarized = true;
             return self.sink.push(node);
         }
@@ -1130,7 +1133,9 @@ impl<'a> Tree<'a> {
             }
         };
         drop(parent);
-        if is_opaque_fast_sum(&node.path, self.xdg) {
+        if is_opaque_fast_sum(&node.path, self.xdg)
+            && !self.exclude.is_some_and(|path| path.starts_with(&node.path))
+        {
             let total = Arc::new(SumAcc::default());
             node.mtime_secs = dir.mtime;
             node.summarize_into(&total);
@@ -1193,6 +1198,7 @@ pub(crate) fn scan(
     root_id: usize,
     progress: &ScanProgress,
     include_system: bool,
+    exclude: Option<&Path>,
 ) -> Vec<SystemHint> {
     let (hint_targets, hint_dirs) = if include_system {
         open_hint_targets(progress)
@@ -1212,6 +1218,7 @@ pub(crate) fn scan(
             let stat = fstat(&fd).ok();
             let (volume, dir) = Volume::rooted_at(fd, stat, progress, true);
             let tree = Tree {
+                exclude,
                 volume,
                 xdg,
                 library_logs: xdg.library.join("Logs"),

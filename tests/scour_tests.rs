@@ -447,6 +447,27 @@ fn parallel_delete_handles_symlinks_safely_and_supports_cancellation() {
 }
 
 #[test]
+fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
+    let tmp = TempDir::new("agent-caches");
+    fs::write(tmp.path().join("item"), b"cache").unwrap();
+    let mut tree = scan_path(tmp.path());
+    let item = tree.node(tree.root).children[0];
+    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    for root in [&xdg.cache, &xdg.library_caches] {
+        for name in ["agent-scratch-2", "agent-foo", "AGENT-scratch", "Agent-Demo/nested"] {
+            let path = root.join(name);
+            let verdict = classify_path(&path, true, false, 1, 1, &xdg).verdict;
+            assert_eq!(verdict, Verdict::Llm);
+            tree.nodes[item.0].path = path.clone();
+            tree.nodes[item.0].verdict = verdict;
+            let plan = plan_delete(&tree, &[item], DeleteMode::Smart, true);
+            assert_eq!(plan.items[0].action, scour::delete::EffectiveAction::Trash, "{path:?}");
+            assert!(!is_bulk_mark_safe(&path, verdict, &xdg), "{path:?}");
+        }
+    }
+}
+
+#[test]
 fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
     let home = PathBuf::from("/fake/home/alice");
     let xdg = XdgDirs::from_home(home.clone());
@@ -1109,6 +1130,29 @@ mod generated_trees {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_preferences_lock_real_parents_of_missing_paths_under_symlinks() {
+    use scour::preferences::Preferences;
+    let tmp = TempDir::new("missing-exclusion");
+    let home = tmp.path().canonicalize().unwrap();
+    let modules = home.join("node_modules");
+    fs::create_dir(&modules).unwrap();
+    fs::write(modules.join("other"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&modules, home.join("alias")).unwrap();
+    let config = home.join("config.toml");
+    fs::write(&config, "exclude = ['~/alias/not-yet/keep']").unwrap();
+    let mut tree = scan_path(&home);
+    let id = tree.find(&modules).unwrap();
+    assert!(tree.quick_clean.contains(&id));
+    tree.apply_preferences(Preferences::load(&config, &home).unwrap());
+    assert!(!tree.quick_clean.contains(&id));
+    assert!(plan_delete(&tree, &[id], DeleteMode::Permanent, false).items.is_empty());
+    expand_summarized_node(&mut tree, id);
+    let other = tree.find(&modules.join("other")).unwrap();
+    assert_eq!(plan_delete(&tree, &[other], DeleteMode::Smart, false).items.len(), 1);
+}
+
 #[test]
 fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
     use scour::preferences::Preferences;
@@ -1138,6 +1182,61 @@ fn cleanup_preferences_lock_excluded_paths_and_parents_even_after_expansion() {
         fs::write(&config, bad).unwrap();
         assert!(Preferences::load(&config, &home).is_err(), "{bad}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_changes_ignore_intentional_privacy_skips_but_keep_the_last_complete_scan() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new("privacy-skip");
+    let compare = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_scour"))
+            .args(["--changes", "--json"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    fs::create_dir_all(home.path().join("Library/Mail")).unwrap();
+    let first = compare();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    fs::write(home.path().join("Library/Mail/private"), vec![1; 8192]).unwrap();
+    let next = compare();
+    assert!(next.status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&next.stdout).unwrap()["delta_bytes"], 0);
+    let unavailable = home.path().join("unavailable");
+    fs::create_dir(&unavailable).unwrap();
+    fs::set_permissions(&unavailable, fs::Permissions::from_mode(0)).unwrap();
+    if fs::read_dir(&unavailable).is_err() {
+        fs::write(home.path().join("visible"), vec![1; 8192]).unwrap();
+        let failed = compare();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete scan"));
+        fs::set_permissions(&unavailable, fs::Permissions::from_mode(0o700)).unwrap();
+        let resumed = compare();
+        assert!(resumed.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert!(report["delta_bytes"].as_i64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn scan_changes_ignore_snapshot_storage_under_an_opaque_parent() {
+    use scour::changes::compare;
+    let home = TempDir::new("opaque-state");
+    let cache = home.path().join("node_modules");
+    let state = cache.join("state/scour");
+    let opts = ScanOptions { path: Some(home.path().into()), include_system: false };
+    compare(&opts, &state, false, 20).unwrap();
+    let next = compare(&opts, &state, false, 20).unwrap();
+    assert_eq!(next.delta_bytes, 0);
+    assert!(next.changes.is_empty());
+    fs::write(cache.join("sibling"), vec![1; 8192]).unwrap();
+    let growth = compare(&opts, &state, true, 20).unwrap();
+    assert_eq!(growth.changes.len(), 1);
+    assert_eq!(growth.changes[0].path, Path::new("node_modules"));
+    assert!(growth.delta_bytes > 0);
 }
 
 #[test]

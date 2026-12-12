@@ -83,11 +83,7 @@ fn main() -> ExitCode {
         return print_report(output);
     }
     if cli.changes {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| scour::disk::XdgDirs::detect().home.join(".local/state"))
-            .join("scour");
+        let state = scour::preferences::snapshot_dir(&scour::disk::XdgDirs::detect().home);
         let output = scour::changes::compare(&scan_opts, &state, cli.dry_run, cli.top)
             .and_then(|report| {
                 if cli.json {
