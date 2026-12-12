@@ -44,6 +44,13 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let preferences = match scour::preferences::Preferences::detect() {
+        Ok(prefs) => prefs,
+        Err(err) => {
+            eprintln!("scour: cannot load cleanup preferences: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let focus = if cli.llm {
         Some(Category::Llm)
     } else if cli.caches {
@@ -59,7 +66,8 @@ fn main() -> ExitCode {
 
     if cli.json || cli.plain || !std::io::stdout().is_terminal() {
         let progress = Arc::new(ScanProgress::new());
-        let tree = scan(&scan_opts, progress);
+        let mut tree = scan(&scan_opts, progress);
+        tree.apply_preferences(preferences);
         let opts = PlainOptions {
             focus,
             top: cli.top,
@@ -83,6 +91,7 @@ fn main() -> ExitCode {
     }
 
     let tui_opts = TuiOptions {
+        preferences,
         scan: scan_opts,
         initial_category: focus,
         dry_run: cli.dry_run,

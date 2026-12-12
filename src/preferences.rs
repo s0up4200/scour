@@ -1,0 +1,142 @@
+use crate::disk::XdgDirs;
+use crate::model::{DirTree, Node, Verdict};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortMode {
+    #[default]
+    Size,
+    Age,
+    Name,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    exclude: Vec<PathBuf>,
+    pub sort: SortMode,
+    pub remember_sort: bool,
+    min_age_days: u32,
+    min_bytes: u64,
+    #[serde(skip)]
+    sort_path: PathBuf,
+}
+
+impl Preferences {
+    pub fn detect() -> io::Result<Self> {
+        let dirs = XdgDirs::detect();
+        Self::load(&dirs.config.join("scour/config.toml"), &dirs.home)
+    }
+
+    pub fn load(config: &Path, home: &Path) -> io::Result<Self> {
+        let text = match fs::read_to_string(config) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !config.is_symlink() => {
+                return Ok(Self::default());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut prefs: Self = toml::from_str(&text).map_err(io::Error::other)?;
+        for path in std::mem::take(&mut prefs.exclude) {
+            let path = match path.strip_prefix("~") {
+                Ok(rel) => home.join(rel),
+                Err(_) => path,
+            };
+            if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Use absolute paths or ~/ paths without .. in exclude",
+                ));
+            }
+            for ancestor in path.ancestors() {
+                let real = match ancestor.canonicalize() {
+                    Ok(real) => real,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.is_symlink() => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if real != ancestor {
+                    prefs
+                        .exclude
+                        .push(real.join(path.strip_prefix(ancestor).unwrap()));
+                }
+                break;
+            }
+            prefs.exclude.push(path);
+        }
+        prefs.sort_path = config.with_file_name("last-sort.json");
+        if prefs.remember_sort
+            && let Ok(data) = fs::read(&prefs.sort_path)
+            && let Ok(sort) = serde_json::from_slice(&data)
+        {
+            prefs.sort = sort;
+        }
+        Ok(prefs)
+    }
+
+    pub fn save_sort(&self, sort: SortMode) -> io::Result<()> {
+        if self.remember_sort && self.sort != sort {
+            write_private(&self.sort_path, &serde_json::to_vec(&sort)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn permits_bulk(&self, node: &Node, now: i64) -> bool {
+        node.size >= self.min_bytes
+            && (self.min_age_days == 0
+                || (node.mtime_secs > 0
+                    && node.mtime_secs <= now - i64::from(self.min_age_days) * 86400))
+    }
+
+    pub(crate) fn protect(&self, nodes: &mut [Node]) {
+        if self.exclude.is_empty() {
+            return;
+        }
+        for node in nodes {
+            if self
+                .exclude
+                .iter()
+                .any(|p| node.path.starts_with(p) || p.starts_with(&node.path))
+            {
+                node.verdict = Verdict::Protected;
+                node.reason = "Locked by cleanup preferences".into();
+            }
+        }
+    }
+}
+
+impl DirTree {
+    pub fn apply_preferences(&mut self, prefs: Preferences) {
+        prefs.protect(&mut self.nodes);
+        self.quick_clean.retain(|id| {
+            let node = &self.nodes[id.0];
+            node.verdict.is_deletable() && prefs.permits_bulk(node, self.now_secs)
+        });
+        self.preferences = prefs;
+    }
+}
+
+pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = file
+        .write_all(contents)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}

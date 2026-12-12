@@ -155,6 +155,7 @@ pub struct SystemHint {
 
 #[derive(Debug, Clone)]
 pub struct DirTree {
+    pub preferences: crate::preferences::Preferences,
     pub root: NodeId,
     pub scan_path: PathBuf,
     pub home_path: PathBuf,
