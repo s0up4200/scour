@@ -1332,3 +1332,45 @@ fn developer_report_separates_merge_status_from_unsaved_work_and_missing_checkou
     let guarded = inspect(&tree, true).unwrap();
     assert!(guarded.worktrees.iter().all(|row| row.dirty.is_none()));
 }
+
+#[test]
+fn batch_updates_match_individual_removals_for_nested_and_sibling_targets() {
+    let tmp = TempDir::new("batch-tree");
+    let root = tmp.path().canonicalize().unwrap();
+    for i in 0..8 {
+        for j in 0..8 {
+            let folder = root.join(format!("project-{i}/build-{j}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("data"), vec![1; (i + j + 1) * 4096]).unwrap();
+        }
+    }
+    let tree = scan_path(&root);
+    let mut seed = 8585u64;
+    for _ in 0..100 {
+        let mut targets = Vec::new();
+        for n in &tree.nodes {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if n.is_dir && n.id != tree.root && seed >> 62 == 0 {
+                targets.push(n.id);
+            }
+        }
+        let mut one = tree.clone();
+        let mut batch = tree.clone();
+        let mut total = 0;
+        for id in collapse_nested(&one, &targets) {
+            total += one.mark_node_deleted(id);
+        }
+        let result = delete_nodes(&mut batch, &targets, DeleteMode::Permanent, true);
+        assert_eq!(total, result.permanent_bytes);
+        for (a, b) in one.nodes.iter().zip(&batch.nodes) {
+            assert_eq!((a.deleted, a.size, a.file_count), (b.deleted, b.size, b.file_count));
+            if b.deleted { continue; }
+            let mut expected = a.children.clone();
+            let mut actual = b.children.clone();
+            expected.sort_unstable_by_key(|id| id.0);
+            actual.sort_unstable_by_key(|id| id.0);
+            assert_eq!(actual, expected);
+            assert!(b.children.windows(2).all(|pair| batch.node(pair[0]).size >= batch.node(pair[1]).size));
+        }
+    }
+}

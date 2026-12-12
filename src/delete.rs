@@ -2,7 +2,7 @@ use crate::classify::{is_bulk_mark_safe, is_protected};
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::model::{DirTree, DiskStats, NodeId};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -458,8 +458,16 @@ pub fn apply_delete_outcome(tree: &mut DirTree, outcome: DeleteBatchOutcome) -> 
         ..Default::default()
     };
 
+    let multiple = outcome.succeeded.len() > 1;
+    let mut changed = HashMap::new();
     for (id, action) in outcome.succeeded {
-        let bytes = tree.mark_node_deleted(id);
+        let bytes = if multiple {
+            tree.remove_node(id, |_, folder, reorder| {
+                *changed.entry(folder).or_insert(false) |= reorder;
+            })
+        } else {
+            tree.mark_node_deleted(id)
+        };
         summary.deleted_count += 1;
         match action {
             EffectiveAction::Permanent => {
@@ -471,6 +479,10 @@ pub fn apply_delete_outcome(tree: &mut DirTree, outcome: DeleteBatchOutcome) -> 
                 summary.trashed_bytes = summary.trashed_bytes.saturating_add(bytes);
             }
         }
+    }
+
+    for (folder, reorder) in changed {
+        tree.refresh_children(folder, reorder);
     }
 
     if let Some(disk) = outcome.updated_disk.filter(|d| d.total_bytes > 0) {

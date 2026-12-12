@@ -369,6 +369,20 @@ impl DirTree {
     }
 
     pub fn mark_node_deleted(&mut self, id: NodeId) -> u64 {
+        self.remove_node(id, |tree, folder, reorder| {
+            if reorder {
+                tree.order_by_size(folder);
+            } else {
+                tree.nodes[folder.0].children.retain(|&child| child != id);
+            }
+        })
+    }
+
+    pub(crate) fn remove_node(
+        &mut self,
+        id: NodeId,
+        mut refresh: impl FnMut(&mut Self, NodeId, bool),
+    ) -> u64 {
         if self.nodes[id.0].deleted {
             return 0;
         }
@@ -376,24 +390,31 @@ impl DirTree {
         let freed_files = self.nodes[id.0].file_count;
         self.mark_subtree_deleted(id);
 
-        let mut folder = self.nodes[id.0].parent;
-        if let Some(parent) = folder {
-            let mut kids = std::mem::take(&mut self.nodes[parent.0].children);
-            kids.retain(|&cid| !self.nodes[cid.0].deleted);
-            self.nodes[parent.0].children = kids;
-        }
+        let parent = self.nodes[id.0].parent;
+        let mut folder = parent;
         while let Some(shrunk) = folder {
             let node = &mut self.nodes[shrunk.0];
             node.size = node.size.saturating_sub(freed_size);
             node.file_count = node.file_count.saturating_sub(freed_files);
             folder = node.parent;
-            if let Some(above) = folder {
-                let mut kids = std::mem::take(&mut self.nodes[above.0].children);
-                kids.sort_by(|a, b| self.nodes[b.0].size.cmp(&self.nodes[a.0].size));
-                self.nodes[above.0].children = kids;
-            }
+            refresh(self, shrunk, Some(shrunk) != parent);
         }
         freed_size
+    }
+
+    pub(crate) fn refresh_children(&mut self, folder: NodeId, reorder: bool) {
+        let mut kids = std::mem::take(&mut self.nodes[folder.0].children);
+        kids.retain(|&id| !self.nodes[id.0].deleted);
+        self.nodes[folder.0].children = kids;
+        if reorder {
+            self.order_by_size(folder);
+        }
+    }
+
+    fn order_by_size(&mut self, folder: NodeId) {
+        let mut kids = std::mem::take(&mut self.nodes[folder.0].children);
+        kids.sort_by_key(|id| std::cmp::Reverse(self.nodes[id.0].size));
+        self.nodes[folder.0].children = kids;
     }
 
     fn mark_subtree_deleted(&mut self, id: NodeId) {
@@ -403,8 +424,7 @@ impl DirTree {
                 continue;
             }
             self.nodes[curr.0].deleted = true;
-            let children = self.nodes[curr.0].children.clone();
-            stack.extend(children);
+            stack.extend_from_slice(&self.nodes[curr.0].children);
         }
     }
 }
