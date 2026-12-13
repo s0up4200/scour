@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use clap::Parser;
 use scour::model::{Category, ScanProgress};
 use scour::plain::{self, PlainOptions};
