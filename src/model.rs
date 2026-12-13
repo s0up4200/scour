@@ -127,6 +127,12 @@ pub struct Node {
     pub deleted: bool,
 }
 
+impl Node {
+    pub(crate) fn needs_listing(&self) -> bool {
+        self.is_dir && !self.deleted && (self.summarized || self.partial_files)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Culprit {
     pub path: PathBuf,
@@ -184,6 +190,20 @@ impl DirTree {
         below_root
             .components()
             .try_fold(self.root, |at, part| self.child_named(at, part.as_os_str()))
+    }
+
+    pub(crate) fn needs_listing_for(&self, path: &std::path::Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.scan_path) else {
+            return false;
+        };
+        let mut at = self.root;
+        for part in relative.components() {
+            let Some(child) = self.child_named(at, part.as_os_str()) else {
+                return self.node(at).needs_listing();
+            };
+            at = child;
+        }
+        false
     }
 
     pub fn find_listing(
