@@ -17,27 +17,68 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
+            target: x86_64-unknown-linux-musl
           - runner: macos-15
             platform: macos-arm64
+            target: ""
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
       ARCHIVE: scour-${{ matrix.platform }}.tar.gz
+      TARGET: ${{ matrix.target }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$TARGET"
       - name: Fetch locked dependencies
-        run: cargo fetch --locked
+        shell: bash
+        run: |
+          if [[ -n "$TARGET" ]]; then
+            cargo fetch --locked --target "$TARGET"
+          else
+            cargo fetch --locked
+          fi
       - name: Test
-        run: cargo test --locked --offline
+        shell: bash
+        run: |
+          if [[ -n "$TARGET" ]]; then
+            cargo test --locked --offline --target "$TARGET"
+          else
+            cargo test --locked --offline
+          fi
       - name: Build and test the archive
         shell: bash
         run: |
-          cargo build --release --locked --offline
-          tar -czf "$ARCHIVE" -C target/release scour
+          if [[ -n "$TARGET" ]]; then
+            cargo build --release --locked --offline --target "$TARGET"
+            bin="target/$TARGET/release/scour"
+          else
+            cargo build --release --locked --offline
+            bin="target/release/scour"
+          fi
+          tar -czf "$ARCHIVE" -C "$(dirname "$bin")" scour
           mkdir unpacked
           tar -xzf "$ARCHIVE" -C unpacked
+          if [[ "$TARGET" == *-musl ]]; then
+            phdrs=$(readelf -l unpacked/scour)
+            if grep -q 'INTERP' <<< "$phdrs"; then
+              echo "::error::Expected a static Linux binary without PT_INTERP"
+              exit 1
+            fi
+            dyn=$(readelf -d unpacked/scour 2>/dev/null || true)
+            if grep -q '(NEEDED)' <<< "$dyn"; then
+              echo "::error::Expected a static Linux binary without NEEDED shared libraries"
+              exit 1
+            fi
+          fi
           version=$(unpacked/scour --version)
           if [[ "$GITHUB_REF_TYPE" == tag && "$version" != "scour ${GITHUB_REF_NAME#v}" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match $version"
