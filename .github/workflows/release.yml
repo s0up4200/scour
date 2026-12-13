@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  pull_request:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCHIVE: scour-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Test
+        run: cargo test --locked --offline
+      - name: Build and test the archive
+        shell: bash
+        run: |
+          cargo build --release --locked --offline
+          tar -czf "$ARCHIVE" -C target/release scour
+          mkdir unpacked
+          tar -xzf "$ARCHIVE" -C unpacked
+          version=$(unpacked/scour --version)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$version" != "scour ${GITHUB_REF_NAME#v}" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match $version"
+            exit 1
+          fi
+          python3 tests/release_smoke.py unpacked/scour
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scour-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: scour-*
+          merge-multiple: true
+      - name: Publish both archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          sha256sum scour-linux-x86_64.tar.gz scour-macos-arm64.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes scour-linux-x86_64.tar.gz scour-macos-arm64.tar.gz SHA256SUMS
