@@ -318,8 +318,7 @@ const OVERRIDABLE_SYSTEM_PREFIXES: &[&str] = &[
 ];
 
 pub fn is_hard_protected_system_path(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    SYSTEM_TOP_DIRS.contains(&path_str.as_ref())
+    SYSTEM_TOP_DIRS.iter().any(|root| path == Path::new(root))
         || HARD_PROTECTED_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix))

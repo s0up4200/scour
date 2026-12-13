@@ -179,6 +179,15 @@ impl Preferences {
 }
 
 impl DirTree {
+    pub(crate) fn refresh_quick_clean(&mut self, xdg: &XdgDirs) {
+        self.quick_clean =
+            crate::scanner::collect_quick_clean(&self.nodes, self.root, xdg, &self.preferences);
+        self.quick_clean.retain(|id| {
+            let node = &self.nodes[id.0];
+            node.verdict.is_deletable() && self.preferences.permits_bulk(node, self.now_secs)
+        });
+    }
+
     pub fn apply_preferences(&mut self, prefs: Preferences) {
         let has_not_system = !prefs.not_system.is_empty();
         let has_exclude = !prefs.exclude.is_empty();
@@ -186,10 +195,6 @@ impl DirTree {
             let xdg = XdgDirs::from_home(self.home_path.clone());
             prefs.reclassify_allowed(&mut self.nodes, &xdg, self.now_secs);
             prefs.protect(&mut self.nodes);
-            if has_not_system {
-                self.quick_clean =
-                    crate::scanner::collect_quick_clean(&self.nodes, self.root, &xdg, &prefs);
-            }
             if self.single_path_mode {
                 self.category_roots = crate::scanner::build_category_roots(
                     &self.nodes,
@@ -198,14 +203,19 @@ impl DirTree {
                     &xdg,
                 );
             }
+            self.preferences = prefs;
+            if has_not_system {
+                self.refresh_quick_clean(&xdg);
+                return;
+            }
         } else {
             prefs.protect(&mut self.nodes);
+            self.preferences = prefs;
         }
         self.quick_clean.retain(|id| {
             let node = &self.nodes[id.0];
-            node.verdict.is_deletable() && prefs.permits_bulk(node, self.now_secs)
+            node.verdict.is_deletable() && self.preferences.permits_bulk(node, self.now_secs)
         });
-        self.preferences = prefs;
     }
 }
 

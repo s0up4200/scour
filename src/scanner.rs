@@ -431,6 +431,9 @@ pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) 
             .collect();
         fresh.retain(|node| !known.contains(&node.path));
     }
+    let reclassified = fresh
+        .iter()
+        .any(|node| tree.preferences.is_not_system(&node.path));
     for mut child in fresh {
         child.id = NodeId(tree.nodes.len());
         child.parent = Some(id);
@@ -442,6 +445,9 @@ pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) 
     folder.children = children;
     folder.summarized = false;
     folder.partial_files = false;
+    if reclassified {
+        tree.refresh_quick_clean(&xdg);
+    }
 }
 
 pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
@@ -1369,5 +1375,77 @@ mod tests {
             &sink,
             &ScanProgress::new()
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_listing_refreshes_quick_clean_for_not_system_children() {
+        let tmp = TestDir::new("expand-not-system");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let config = tmp.path().join("config.toml");
+        fs::write(&config, "not_system = [\"/var/git\"]\nmin_bytes = 500\n").unwrap();
+        let prefs = Preferences::load(&config, &home).unwrap();
+        let xdg = XdgDirs::from_home(home.clone());
+        let now = 1_750_000_000i64;
+
+        let make = |id: usize, parent: Option<usize>, path: &str, name: &str, size: u64, children: Vec<usize>, summarized: bool| {
+            let p = PathBuf::from(path);
+            let c = classify_path(&p, true, false, now, now, &xdg);
+            Node {
+                id: NodeId(id),
+                parent: parent.map(NodeId),
+                name: name.to_string(),
+                path: p,
+                size,
+                file_count: 1,
+                mtime_secs: now,
+                is_dir: true,
+                is_symlink: false,
+                summarized,
+                partial_files: false,
+                verdict: c.verdict,
+                category: Category::Home,
+                reason: c.reason,
+                children: children.into_iter().map(NodeId).collect(),
+                deleted: false,
+            }
+        };
+
+        let mut tree = DirTree {
+            preferences: Preferences::default(),
+            root: NodeId(0),
+            scan_path: PathBuf::from("/var/git"),
+            home_path: xdg.home.clone(),
+            single_path_mode: true,
+            nodes: vec![
+                make(0, None, "/var/git", "git", 2000, vec![1], false),
+                make(1, Some(0), "/var/git/.venv", ".venv", 2000, vec![], true),
+            ],
+            category_roots: Vec::new(),
+            quick_clean: Vec::new(),
+            system_hints: Vec::new(),
+            disk: DiskStats::default(),
+            elapsed: Duration::ZERO,
+            skipped_entries: 0,
+            now_secs: now,
+        };
+        tree.apply_preferences(prefs);
+        assert!(tree.quick_clean.is_empty());
+
+        add_listing(
+            &mut tree,
+            NodeId(1),
+            vec![
+                make(99, None, "/var/git/.venv/node_modules", "node_modules", 1500, vec![], true),
+                make(100, None, "/var/git/.venv/.next", ".next", 100, vec![], true),
+            ],
+        );
+
+        assert_eq!(tree.quick_clean.len(), 1);
+        assert_eq!(
+            tree.node(tree.quick_clean[0]).path,
+            Path::new("/var/git/.venv/node_modules")
+        );
     }
 }

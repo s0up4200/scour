@@ -1691,7 +1691,18 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     let now = 1_750_000_000i64;
 
     let config = tmp.path().join("config.toml");
-    for rejected in ["/", "/var", "/opt", "/usr", "/etc/app", "/boot/efi"] {
+    for rejected in [
+        "/",
+        "/var",
+        "/var/",
+        "/opt",
+        "/opt/",
+        "/usr",
+        "/usr/",
+        "/usr/.",
+        "/etc/app",
+        "/boot/efi",
+    ] {
         fs::write(&config, format!("not_system = [{rejected:?}]\n")).unwrap();
         assert!(
             Preferences::load(&config, &home).is_err(),
