@@ -1,10 +1,11 @@
 use crate::classify::{
     Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
-    is_bulk_mark_safe, is_cache_entry,
+    is_bulk_mark_safe_with, is_cache_entry,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
 use crate::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, SystemHint, Verdict};
+use crate::preferences::Preferences;
 #[cfg(unix)]
 use crate::walk;
 #[cfg(not(unix))]
@@ -290,9 +291,10 @@ impl Scanned<'_> {
             ..
         } = self.target;
         let category_roots = build_category_roots(&nodes, self.root, *single_path_mode, self.xdg);
-        let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg);
+        let default_prefs = Preferences::default();
+        let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg, &default_prefs);
         DirTree {
-            preferences: Default::default(),
+            preferences: default_prefs,
             root: self.root,
             scan_path: path.clone(),
             home_path: self.xdg.home.clone(),
@@ -417,6 +419,9 @@ impl FolderRequest {
 }
 
 pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) {
+    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    tree.preferences
+        .reclassify_allowed(&mut fresh, &xdg, tree.now_secs);
     tree.preferences.protect(&mut fresh);
     let mut children = std::mem::take(&mut tree.node_mut(id).children);
     if !children.is_empty() {
@@ -775,10 +780,15 @@ impl QuickCleanContainers {
     }
 }
 
-fn collect_quick_clean(nodes: &[Node], root_id: NodeId, xdg: &XdgDirs) -> Vec<NodeId> {
+pub(crate) fn collect_quick_clean(
+    nodes: &[Node],
+    root_id: NodeId,
+    xdg: &XdgDirs,
+    prefs: &Preferences,
+) -> Vec<NodeId> {
     let containers = QuickCleanContainers::new(xdg);
     let mut out = Vec::new();
-    collect_quick_clean_rec(nodes, root_id, xdg, &containers, 0, &mut out);
+    collect_quick_clean_rec(nodes, root_id, xdg, prefs, &containers, 0, &mut out);
     out.sort_unstable_by(|a, b| nodes[b.0].size.cmp(&nodes[a.0].size));
     out
 }
@@ -787,6 +797,7 @@ fn collect_quick_clean_rec(
     nodes: &[Node],
     id: NodeId,
     xdg: &XdgDirs,
+    prefs: &Preferences,
     containers: &QuickCleanContainers,
     depth: usize,
     out: &mut Vec<NodeId>,
@@ -802,7 +813,8 @@ fn collect_quick_clean_rec(
     if depth > 0
         && node.verdict.is_reclaimable()
         && !containers.holds(nodes, node)
-        && is_bulk_mark_safe(&node.path, node.verdict, xdg)
+        && !prefs.is_excluded(&node.path)
+        && is_bulk_mark_safe_with(&node.path, node.verdict, xdg, prefs.is_not_system(&node.path))
     {
         out.push(id);
         return;
@@ -810,7 +822,7 @@ fn collect_quick_clean_rec(
 
     if node.is_dir && (depth == 0 || !is_cache_entry(&node.path, xdg)) {
         for &cid in &node.children {
-            collect_quick_clean_rec(nodes, cid, xdg, containers, depth + 1, out);
+            collect_quick_clean_rec(nodes, cid, xdg, prefs, containers, depth + 1, out);
         }
     }
 }
@@ -1255,7 +1267,7 @@ mod tests {
                         .any(|n| n.path == mixed.join("project") && !n.summarized)
                 );
             }
-            assert!(collect_quick_clean(&nodes, NodeId(0), &xdg).is_empty());
+            assert!(collect_quick_clean(&nodes, NodeId(0), &xdg, &Preferences::default()).is_empty());
         }
     }
 

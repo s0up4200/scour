@@ -1,6 +1,7 @@
-use crate::classify::{is_bulk_mark_safe, is_protected};
+use crate::classify::is_bulk_mark_safe_with;
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::model::{DirTree, DiskStats, NodeId};
+use crate::preferences::Preferences;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -274,15 +275,26 @@ fn is_btrfs_path(_path: &Path) -> bool {
 }
 
 pub fn effective_action(tree: &DirTree, id: NodeId, mode: DeleteMode) -> EffectiveAction {
-    action_for(tree.node(id), mode, &XdgDirs::from_home(tree.home_path.clone()))
+    action_for(
+        tree.node(id),
+        mode,
+        &XdgDirs::from_home(tree.home_path.clone()),
+        &tree.preferences,
+    )
 }
 
-fn action_for(n: &crate::model::Node, mode: DeleteMode, xdg: &XdgDirs) -> EffectiveAction {
+fn action_for(
+    n: &crate::model::Node,
+    mode: DeleteMode,
+    xdg: &XdgDirs,
+    prefs: &Preferences,
+) -> EffectiveAction {
     match mode {
         DeleteMode::Permanent => EffectiveAction::Permanent,
         DeleteMode::Trash => EffectiveAction::Trash,
         DeleteMode::Smart => {
-            if is_bulk_mark_safe(&n.path, n.verdict, xdg)
+            if (!prefs.is_excluded(&n.path)
+                && is_bulk_mark_safe_with(&n.path, n.verdict, xdg, prefs.is_not_system(&n.path)))
                 || n.path.starts_with(&xdg.trash_files)
                 || n.path.starts_with(&xdg.mac_trash)
             {
@@ -336,7 +348,7 @@ pub fn plan_delete(tree: &DirTree, ids: &[NodeId], mode: DeleteMode, dry_run: bo
         if n.deleted {
             continue;
         }
-        if !n.verdict.is_deletable() || is_protected(&n.path, &xdg) {
+        if !n.verdict.is_deletable() || tree.preferences.is_protected(&n.path, &xdg) {
             plan.protected_skipped += 1;
             continue;
         }
@@ -344,7 +356,7 @@ pub fn plan_delete(tree: &DirTree, ids: &[NodeId], mode: DeleteMode, dry_run: bo
             id,
             path: n.path.clone(),
             display_name: n.name.clone(),
-            action: action_for(n, mode, &xdg),
+            action: action_for(n, mode, &xdg, &tree.preferences),
         });
     }
     plan

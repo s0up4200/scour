@@ -2,9 +2,10 @@
 
 use ratatui::style::Color;
 use scour::classify::{classify_path, is_bulk_mark_safe, is_opaque_fast_sum, is_protected, is_tcc_skip_dir, is_whole_unit};
-use scour::delete::{DeleteMode, DeleteProgress, collapse_nested, delete_nodes, execute_delete_plan, plan_delete, remove_dir_parallel};
+use scour::delete::{DeleteMode, DeleteProgress, EffectiveAction, collapse_nested, delete_nodes, effective_action, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
-use scour::model::{ScanProgress, Verdict};
+use scour::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, Verdict};
+use scour::preferences::Preferences;
 use scour::scanner::{ScanOptions, expand_summarized_node, scan};
 use scour::theme::{Theme, parse_hex_color};
 use std::fs;
@@ -1643,4 +1644,155 @@ fn batch_updates_match_individual_removals_for_nested_and_sibling_targets() {
             assert!(b.children.windows(2).all(|pair| batch.node(pair[0]).size >= batch.node(pair[1]).size));
         }
     }
+}
+
+#[test]
+fn opt_subfolders_classify_normally_while_opt_and_homebrew_stay_locked() {
+    let xdg = XdgDirs::from_home(PathBuf::from("/home/tester"));
+    let now = 1_750_000_000i64;
+
+    for locked in ["/opt", "/opt/homebrew", "/opt/homebrew/Cellar/git"] {
+        let p = Path::new(locked);
+        assert!(is_protected(p, &xdg), "expected protected for {locked}");
+        let c = classify_path(p, true, false, now, now, &xdg);
+        assert_eq!(c.verdict, Verdict::System, "expected System for {locked}");
+    }
+
+    let opt_git = Path::new("/opt/git/repo");
+    assert!(!is_protected(opt_git, &xdg));
+    assert_eq!(
+        classify_path(opt_git, true, false, now, now, &xdg).verdict,
+        Verdict::Yours
+    );
+
+    let opt_nm = Path::new("/opt/git/repo/node_modules");
+    assert!(!is_protected(opt_nm, &xdg));
+    let nm_class = classify_path(opt_nm, true, false, now, now, &xdg);
+    assert_eq!(nm_class.verdict, Verdict::Junk);
+    assert!(is_bulk_mark_safe(opt_nm, nm_class.verdict, &xdg));
+
+    for boundary in ["/usr2/repo/node_modules", "/bootleg/repo/node_modules"] {
+        let p = Path::new(boundary);
+        assert!(!is_protected(p, &xdg), "should not lock {boundary}");
+        assert_eq!(
+            classify_path(p, true, false, now, now, &xdg).verdict,
+            Verdict::Junk,
+            "should classify {boundary} as Junk"
+        );
+    }
+}
+
+#[test]
+fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
+    let tmp = TempDir::new("not-system");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let xdg = XdgDirs::from_home(home.clone());
+    let now = 1_750_000_000i64;
+
+    let config = tmp.path().join("config.toml");
+    for rejected in ["/", "/var", "/opt", "/usr", "/etc/app", "/boot/efi"] {
+        fs::write(&config, format!("not_system = [{rejected:?}]\n")).unwrap();
+        assert!(
+            Preferences::load(&config, &home).is_err(),
+            "expected not_system = [{rejected:?}] to be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let sneaky = tmp.path().join("etc-link");
+        std::os::unix::fs::symlink("/etc", &sneaky).unwrap();
+        fs::write(&config, format!("not_system = [{:?}]\n", sneaky.display().to_string())).unwrap();
+        assert!(
+            Preferences::load(&config, &home).is_err(),
+            "symlink to /etc in not_system must be rejected"
+        );
+    }
+
+    fs::write(
+        &config,
+        "not_system = [\"/var/git\", \"/usr/local/src\"]\nexclude = [\"/var/git/keep\"]\n",
+    )
+    .unwrap();
+    let prefs = Preferences::load(&config, &home).unwrap();
+    assert!(prefs.is_not_system(Path::new("/var/git/repo/node_modules")));
+    assert!(prefs.is_not_system(Path::new("/usr/local/src/app/node_modules")));
+    assert!(!prefs.is_protected(Path::new("/var/git/repo/node_modules"), &xdg));
+    assert!(!prefs.is_protected(Path::new("/usr/local/src/app/node_modules"), &xdg));
+    assert!(prefs.is_protected(Path::new("/var/git/keep"), &xdg));
+    assert!(prefs.is_protected(Path::new("/var/git"), &xdg));
+    assert!(prefs.is_protected(Path::new("/var/lib/docker"), &xdg));
+    assert!(prefs.is_protected(&xdg.home.join(".ssh"), &xdg));
+
+    let make_node = |id: usize, parent: Option<usize>, path: &str, name: &str, size: u64, children: Vec<usize>| {
+        let p = PathBuf::from(path);
+        let c = classify_path(&p, true, false, now, now, &xdg);
+        Node {
+            id: NodeId(id),
+            parent: parent.map(NodeId),
+            name: name.to_string(),
+            path: p,
+            size,
+            file_count: 10,
+            mtime_secs: now,
+            is_dir: true,
+            is_symlink: false,
+            summarized: false,
+            partial_files: false,
+            verdict: c.verdict,
+            category: Category::Home,
+            reason: c.reason,
+            children: children.into_iter().map(NodeId).collect(),
+            deleted: false,
+        }
+    };
+
+    let mut tree = DirTree {
+        preferences: Preferences::default(),
+        root: NodeId(0),
+        scan_path: PathBuf::from("/var/git"),
+        home_path: xdg.home.clone(),
+        single_path_mode: true,
+        nodes: vec![
+            make_node(0, None, "/var/git", "git", 5000, vec![1, 3, 5]),
+            make_node(1, Some(0), "/var/git/repo", "repo", 2000, vec![2]),
+            make_node(2, Some(1), "/var/git/repo/node_modules", "node_modules", 2000, vec![]),
+            make_node(3, Some(0), "/var/git/keep", "keep", 1000, vec![4]),
+            make_node(4, Some(3), "/var/git/keep/node_modules", "node_modules", 1000, vec![]),
+            make_node(5, Some(0), "/usr/local/src/app/node_modules", "node_modules", 2000, vec![]),
+        ],
+        category_roots: Vec::new(),
+        quick_clean: Vec::new(),
+        system_hints: Vec::new(),
+        disk: DiskStats::default(),
+        elapsed: std::time::Duration::ZERO,
+        skipped_entries: 0,
+        now_secs: now,
+    };
+
+    assert_eq!(tree.node(NodeId(2)).verdict, Verdict::Protected);
+    assert_eq!(tree.node(NodeId(5)).verdict, Verdict::System);
+    tree.apply_preferences(prefs);
+
+    assert_eq!(tree.node(NodeId(0)).verdict, Verdict::Protected);
+    assert_eq!(tree.node(NodeId(1)).verdict, Verdict::Yours);
+    assert_eq!(tree.node(NodeId(2)).verdict, Verdict::Junk);
+    assert_eq!(tree.node(NodeId(3)).verdict, Verdict::Protected);
+    assert_eq!(tree.node(NodeId(4)).verdict, Verdict::Protected);
+    assert_eq!(tree.node(NodeId(5)).verdict, Verdict::Junk);
+    assert_eq!(tree.quick_clean, vec![NodeId(2), NodeId(5)]);
+    assert_eq!(
+        effective_action(&tree, NodeId(2), DeleteMode::Smart),
+        EffectiveAction::Permanent
+    );
+    assert_eq!(
+        effective_action(&tree, NodeId(5), DeleteMode::Smart),
+        EffectiveAction::Permanent
+    );
+
+    let plan = plan_delete(&tree, &[NodeId(2), NodeId(4), NodeId(5)], DeleteMode::Smart, true);
+    assert_eq!(plan.protected_skipped, 1);
+    assert_eq!(plan.items.len(), 2);
+    assert!(plan.items.iter().all(|item| item.action == EffectiveAction::Permanent));
 }
