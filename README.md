@@ -60,6 +60,10 @@ Five design choices keep scans fast:
 
 ## Install
 
+Check [Releases](https://github.com/s0up4200/scour/releases) for Linux x86_64 and Apple silicon builds. Verify the archive against `SHA256SUMS`, extract it and put `scour` in `~/.local/bin`.
+
+### Build from source
+
 Install Rust and Cargo on your system before you build `scour`.
 
 1. Clone this repository and open the project directory.

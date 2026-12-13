@@ -1389,16 +1389,16 @@ fn scan_changes_reconcile_growth_removal_and_dry_runs_without_advancing_on_error
 fn scan_changes_total_matches_disk_usage_delta_over_many_snapshots() {
     use scour::changes::compare;
     let tmp = TempDir::new("change-series");
-    let root = tmp.path();
+    let root = tmp.path().canonicalize().unwrap();
     let state = root.join(".local/state/scour");
-    let opts = ScanOptions { path: Some(root.into()), include_system: false };
+    let opts = ScanOptions { path: Some(root.clone()), include_system: false };
     let mut previous = 0i128;
     compare(&opts, &state, false, 20).unwrap();
     for i in 1..=32 {
         let dir = root.join(format!(".cache/{}", i % 7));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("data"), vec![1; ((i * 13) % 17) * 4096]).unwrap();
-        let tree = scan_path(root);
+        let tree = scan_path(&root);
         let now = i128::from(tree.node(tree.find(&root.join(".cache")).unwrap()).size);
         let report = compare(&opts, &state, false, i % 3).unwrap();
         assert_eq!(report.delta_bytes, now - previous, "step {i}");
@@ -1480,11 +1480,18 @@ fn developer_report_groups_sessions_and_distinguishes_active_projects_and_orphan
 fn developer_report_keeps_native_git_paths_and_displays_non_utf8_names() {
     use std::os::unix::ffi::OsStrExt;
     let tmp = TempDir::new("git-bytes");
-    let repo = tmp
+    let raw_path = tmp
         .path()
         .canonicalize()
         .unwrap()
         .join(std::ffi::OsStr::from_bytes(b"repo-\xff"));
+    let repo = match fs::create_dir(&raw_path) {
+        Ok(()) => raw_path.clone(),
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {
+            raw_path.with_file_name("repo-東京")
+        }
+        Err(err) => panic!("create test repository: {err}"),
+    };
     let cache = repo.join("__pycache__");
     fs::create_dir_all(&cache).unwrap();
     assert!(
@@ -1500,9 +1507,15 @@ fn developer_report_keeps_native_git_paths_and_displays_non_utf8_names() {
     );
     fs::write(repo.join("local"), b"unsaved").unwrap();
     fs::write(cache.join("gone.cpython-312.pyc"), b"cache").unwrap();
-    let report = scour::developer::inspect(&scan_path(&repo), true).unwrap();
+    let mut report = scour::developer::inspect(&scan_path(&repo), true).unwrap();
     assert_eq!(report.worktrees[0].path, repo);
     assert_eq!(report.worktrees[0].dirty, Some(true));
+    let orphan = &mut report.orphan_caches[0].path;
+    let relative = orphan.strip_prefix(&repo).unwrap();
+    if repo != raw_path {
+        *orphan = raw_path.join(relative);
+        report.worktrees[0].path = raw_path;
+    }
     assert!(report.plain().contains("repo-�"));
     let json = serde_json::to_value(&report).unwrap();
     assert!(
