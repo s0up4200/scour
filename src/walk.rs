@@ -1,6 +1,6 @@
 use crate::classify::{
-    is_agent_container_name, is_installer_name, is_opaque_fast_sum, is_tcc_skip_dir,
-    system_hint_targets, system_reason,
+    is_agent_container_name, is_cache_entry, is_installer_name, is_tcc_skip_dir,
+    should_summarize, system_hint_targets, system_reason,
 };
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
@@ -1045,7 +1045,8 @@ struct Tree<'a> {
 impl<'a> Tree<'a> {
     fn keeps_all_files(&self, node: &RawNode, depth: usize) -> bool {
         let xdg = self.xdg;
-        depth <= 1
+        depth == 0
+            || (depth == 1 && !is_cache_entry(&node.path, xdg))
             || node.path == xdg.downloads
             || node.path == xdg.trash_files
             || node.path == xdg.mac_trash
@@ -1145,9 +1146,7 @@ impl<'a> Tree<'a> {
             }
         };
         drop(parent);
-        if is_opaque_fast_sum(&node.path, self.xdg)
-            && !self.exclude.is_some_and(|path| path.starts_with(&node.path))
-        {
+        if should_summarize(&node.path, depth, self.xdg, self.exclude) {
             let total = Arc::new(SumAcc::default());
             node.mtime_secs = dir.mtime;
             node.summarize_into(&total);

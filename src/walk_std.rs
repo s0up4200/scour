@@ -1,4 +1,4 @@
-use crate::classify::is_opaque_fast_sum;
+use crate::classify::should_summarize;
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
 use crate::scanner::{
@@ -59,9 +59,7 @@ impl Walk<'_> {
             node.file_count = 1;
             return self.sink.push(node);
         }
-        if depth > 0 && is_opaque_fast_sum(&node.path, self.xdg)
-            && !self.exclude.is_some_and(|path| path.starts_with(&node.path))
-        {
+        if should_summarize(&node.path, depth, self.xdg, self.exclude) {
             let total = Arc::new(SumAcc::default());
             node.summarize_into(&total);
             let path = node.path.clone();

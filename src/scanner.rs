@@ -1,6 +1,6 @@
 use crate::classify::{
     Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
-    is_bulk_mark_safe,
+    is_bulk_mark_safe, is_cache_entry,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
@@ -732,7 +732,7 @@ fn collect_quick_clean_rec(
         return;
     }
 
-    if node.is_dir {
+    if node.is_dir && (depth == 0 || !is_cache_entry(&node.path, xdg)) {
         for &cid in &node.children {
             collect_quick_clean_rec(nodes, cid, xdg, containers, depth + 1, out);
         }
@@ -1041,6 +1041,57 @@ mod tests {
                         .all(|w| nodes[w[0].0].size >= nodes[w[1].0].size)
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_entries_keep_one_level_of_directory_totals() {
+        let tmp = TestDir::new("cache-listing");
+        let root = tmp.path();
+        let mut xdg = fake_xdg();
+        xdg.cache = root.join("custom-cache");
+        xdg.library_caches = root.join("Library/Caches");
+        for cache in [&xdg.cache, &xdg.library_caches] {
+            let scratch = cache.join("agent-scratch");
+            fs::create_dir_all(scratch.join("build/deep")).unwrap();
+            fs::write(scratch.join("build/deep/output"), vec![1; 8192]).unwrap();
+            fs::create_dir(scratch.join("empty")).unwrap();
+            let mixed = cache.join(".claude");
+            fs::create_dir_all(mixed.join("project")).unwrap();
+            fs::write(mixed.join("project/output"), vec![1; 8192]).unwrap();
+            fs::write(mixed.join("log"), b"log").unwrap();
+        }
+
+        for scan in [crate::walk::scan, crate::walk_std::scan] {
+            let read = |path: &Path| {
+                let sink = NodeSink::starting_at(0);
+                let id = sink.reserve_ids(1);
+                scan(path, &xdg, &sink, id, &ScanProgress::new(), false, None);
+                assemble(sink, &xdg, 0)
+            };
+            let nodes = read(root);
+            for cache in [&xdg.cache, &xdg.library_caches] {
+                let scratch = cache.join("agent-scratch");
+                let folder = nodes.iter().find(|n| n.path == scratch).unwrap();
+                assert!(!folder.summarized && !folder.partial_files);
+                assert_eq!(folder.children.len(), 2);
+                let build = &nodes[folder.children[0].0];
+                assert_eq!(build.name, "build");
+                assert!(build.summarized && build.children.is_empty());
+                assert_eq!((build.file_count, folder.file_count), (1, 1));
+                assert!(build.size > 0);
+                assert_eq!(build.size, folder.size);
+                let direct = read(&scratch);
+                assert!(direct.iter().any(|n| n.path == scratch.join("build/deep")));
+
+                let mixed = cache.join(".claude");
+                let folder = nodes.iter().find(|n| n.path == mixed).unwrap();
+                assert_eq!(folder.file_count, 2);
+                assert!(!folder.summarized);
+                assert!(nodes.iter().any(|n| n.path == mixed.join("project") && n.summarized));
+            }
+            assert!(collect_quick_clean(&nodes, NodeId(0), &xdg).is_empty());
         }
     }
 
