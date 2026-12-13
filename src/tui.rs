@@ -1,4 +1,4 @@
-use crate::classify::{is_bulk_mark_safe, is_whole_unit};
+use crate::classify::{is_bulk_mark_safe_with, is_whole_unit};
 use crate::disk::XdgDirs;
 use crate::delete::{
     DeleteBatchOutcome, DeleteMode, DeletePlan, DeleteProgress, DeleteSummary, EffectiveAction,
@@ -131,7 +131,14 @@ const DAY_SECS: i64 = 86_400;
 
 fn bulk_candidate(tree: &DirTree, id: NodeId, xdg: &XdgDirs) -> bool {
     let n = tree.node(id);
-    tree.preferences.permits_bulk(n, tree.now_secs) && is_bulk_mark_safe(&n.path, n.verdict, xdg)
+    tree.preferences.permits_bulk(n, tree.now_secs)
+        && !tree.preferences.is_excluded(&n.path)
+        && is_bulk_mark_safe_with(
+            &n.path,
+            n.verdict,
+            xdg,
+            tree.preferences.is_not_system(&n.path),
+        )
 }
 
 fn parse_age_days(input: &str) -> Option<i64> {

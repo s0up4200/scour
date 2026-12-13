@@ -297,11 +297,55 @@ fn is_agent_scratch(name: &str) -> bool {
     name.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
 }
 
+const HARD_PROTECTED_PREFIXES: &[&str] = &[
+    "/etc",
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/System",
+    "/private/etc",
+];
+
+const OVERRIDABLE_SYSTEM_PREFIXES: &[&str] = &[
+    "/usr",
+    "/opt/homebrew",
+    "/nix",
+    "/root",
+    "/Library",
+    "/Applications",
+];
+
+pub fn is_hard_protected_system_path(path: &Path) -> bool {
+    SYSTEM_TOP_DIRS.iter().any(|root| path == Path::new(root))
+        || HARD_PROTECTED_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+fn is_overridable_system_path(path: &Path) -> bool {
+    OVERRIDABLE_SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        || (path.starts_with("/var") && !path.starts_with("/var/folders"))
+        || (path.starts_with("/private/var") && !path.starts_with("/private/var/folders"))
+}
+
 pub fn is_bulk_mark_safe(path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
+    is_bulk_mark_safe_with(path, verdict, xdg, false)
+}
+
+pub fn is_bulk_mark_safe_with(
+    path: &Path,
+    verdict: Verdict,
+    xdg: &XdgDirs,
+    allow_system: bool,
+) -> bool {
     if !verdict.is_reclaimable()
         || path.starts_with(&xdg.trash_files)
         || path.starts_with(&xdg.mac_trash)
-        || is_protected(path, xdg)
+        || is_protected_with(path, xdg, allow_system)
     {
         return false;
     }
@@ -582,8 +626,11 @@ pub fn is_agent_container_name(name: &str) -> bool {
 }
 
 pub fn is_protected(path: &Path, xdg: &XdgDirs) -> bool {
-    let path_str = path.to_string_lossy();
-    if SYSTEM_TOP_DIRS.contains(&path_str.as_ref()) {
+    is_protected_with(path, xdg, false)
+}
+
+pub fn is_protected_with(path: &Path, xdg: &XdgDirs, allow_system: bool) -> bool {
+    if is_hard_protected_system_path(path) {
         return true;
     }
     if path == xdg.home
@@ -602,29 +649,7 @@ pub fn is_protected(path: &Path, xdg: &XdgDirs) -> bool {
     {
         return true;
     }
-    for prefix in [
-        "/usr",
-        "/etc",
-        "/opt",
-        "/boot",
-        "/nix",
-        "/proc",
-        "/sys",
-        "/dev",
-        "/run",
-        "/root",
-        "/System",
-        "/Library",
-        "/Applications",
-        "/private/etc",
-    ] {
-        if path == Path::new(prefix) || path.starts_with(prefix) {
-            return true;
-        }
-    }
-    if (path.starts_with("/var") && !path.starts_with("/var/folders"))
-        || (path.starts_with("/private/var") && !path.starts_with("/private/var/folders"))
-    {
+    if !allow_system && is_overridable_system_path(path) {
         return true;
     }
     if path
@@ -811,6 +836,18 @@ pub fn classify_path(
     now_secs: i64,
     xdg: &XdgDirs,
 ) -> Classification {
+    classify_path_with(path, is_dir, is_symlink, mtime_secs, now_secs, xdg, false)
+}
+
+pub fn classify_path_with(
+    path: &Path,
+    is_dir: bool,
+    is_symlink: bool,
+    mtime_secs: i64,
+    now_secs: i64,
+    xdg: &XdgDirs,
+    allow_system: bool,
+) -> Classification {
     let path_str = path.to_string_lossy();
     let name = path
         .file_name()
@@ -818,14 +855,16 @@ pub fn classify_path(
         .unwrap_or("");
     let lower = name.to_ascii_lowercase();
 
-    if let Some(reason) = system_reason(&path_str) {
+    if !allow_system
+        && let Some(reason) = system_reason(&path_str)
+    {
         return Classification {
             verdict: Verdict::System,
             reason: reason.to_string(),
         };
     }
 
-    if is_protected(path, xdg) {
+    if is_protected_with(path, xdg, allow_system) {
         let reason = if is_inside_agent_dir(path, &xdg.home) {
             "agent config, credentials or skills · kept safe"
         } else if path_str.contains(".ssh")
@@ -1326,58 +1365,59 @@ fn is_rust_target(path: &Path) -> bool {
 }
 
 pub fn system_reason(path: &str) -> Option<&'static str> {
-    if path.starts_with("/opt/homebrew") {
+    let p = Path::new(path);
+    if p.starts_with("/opt/homebrew") {
         return Some("Homebrew cellar & packages · clean with `brew cleanup`");
     }
-    if path.starts_with("/Library/Developer") {
+    if p.starts_with("/Library/Developer") {
         return Some("Xcode & command-line tools · manage via Xcode");
     }
-    if path.starts_with("/Library/Caches") {
+    if p.starts_with("/Library/Caches") {
         return Some("macOS system caches · managed by OS");
     }
-    if path.starts_with("/Library/Logs") || path.starts_with("/private/var/log") {
+    if p.starts_with("/Library/Logs") || p.starts_with("/private/var/log") {
         return Some("macOS system logs");
     }
-    if path.starts_with("/Library/Updates") {
+    if p.starts_with("/Library/Updates") {
         return Some("macOS software updates · managed by OS");
     }
-    if path.starts_with("/private/var/vm") {
+    if p.starts_with("/private/var/vm") {
         return Some("macOS swap & sleep image · managed by OS");
     }
-    if path.starts_with("/System") {
+    if p.starts_with("/System") {
         return Some("macOS sealed system volume · read-only");
     }
-    if path.starts_with("/var/cache/pacman") {
+    if p.starts_with("/var/cache/pacman") {
         return Some("pacman cache · shrink with `sudo paccache -rk1`");
     }
-    if path.starts_with("/var/cache/apt") {
+    if p.starts_with("/var/cache/apt") {
         return Some("apt cache · shrink with `sudo apt clean`");
     }
-    if path.starts_with("/var/cache/dnf") || path.starts_with("/var/cache/libdnf5") {
+    if p.starts_with("/var/cache/dnf") || p.starts_with("/var/cache/libdnf5") {
         return Some("dnf cache · shrink with `sudo dnf clean all`");
     }
-    if path.starts_with("/var/log/journal") {
+    if p.starts_with("/var/log/journal") {
         return Some("systemd journal · shrink with `sudo journalctl --vacuum-size=500M`");
     }
-    if path.starts_with("/var/lib/systemd/coredump") {
+    if p.starts_with("/var/lib/systemd/coredump") {
         return Some("crash dumps · inspect with `coredumpctl`");
     }
-    if path.starts_with("/var/lib/docker") {
+    if p.starts_with("/var/lib/docker") {
         return Some("Docker images & volumes · shrink with `docker system prune`");
     }
-    if path.starts_with("/var/lib/containers") {
+    if p.starts_with("/var/lib/containers") {
         return Some("Podman images · shrink with `podman system prune`");
     }
-    if path.starts_with("/var/lib/flatpak") {
+    if p.starts_with("/var/lib/flatpak") {
         return Some("Flatpak apps · prune with `flatpak uninstall --unused`");
     }
-    if path.starts_with("/var/lib/snapd") {
+    if p.starts_with("/var/lib/snapd") {
         return Some("Snap packages · remove old revisions with `snap`");
     }
-    if path.starts_with("/usr") || path.starts_with("/opt") {
+    if p.starts_with("/usr") || p == Path::new("/opt") {
         return Some("installed packages · manage via system package manager");
     }
-    if path.starts_with("/boot") {
+    if p.starts_with("/boot") {
         return Some("boot & kernel files · managed by OS");
     }
     None

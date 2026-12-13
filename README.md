@@ -123,13 +123,14 @@ Create `$XDG_CONFIG_HOME/scour/config.toml` (usually `~/.config/scour/config.tom
 
 ```toml
 exclude = ["~/projects/keep", "/data/archive"]
+not_system = ["/var/git", "/usr/local/src"]
 min_age_days = 7
 min_bytes = 1048576
 sort = "size" # size, age, name
 remember_sort = true
 ```
 
-Excluded paths still count toward disk usage, but Scour locks them, their contents and their parents against deletion. The minimums apply to Quick Clean, `M` and `o`, and the optional sort preference saves on exit outside dry runs.
+Excluded paths still count toward disk usage, but Scour locks them, their contents and their parents against deletion. `not_system` marks specific subfolders under system prefixes such as `/var` or `/usr` as regular user workspaces so build artifacts inside them classify and clean normally, while OS-critical directories, sensitive credentials and `exclude` rules stay locked. The minimums apply to Quick Clean, `M` and `o`, and the optional sort preference saves on exit outside dry runs.
 
 ## Compare scans
 

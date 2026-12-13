@@ -1,10 +1,11 @@
 use crate::classify::{
     Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
-    is_bulk_mark_safe, is_cache_entry,
+    is_bulk_mark_safe_with, is_cache_entry,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
 use crate::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, SystemHint, Verdict};
+use crate::preferences::Preferences;
 #[cfg(unix)]
 use crate::walk;
 #[cfg(not(unix))]
@@ -290,9 +291,10 @@ impl Scanned<'_> {
             ..
         } = self.target;
         let category_roots = build_category_roots(&nodes, self.root, *single_path_mode, self.xdg);
-        let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg);
+        let default_prefs = Preferences::default();
+        let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg, &default_prefs);
         DirTree {
-            preferences: Default::default(),
+            preferences: default_prefs,
             root: self.root,
             scan_path: path.clone(),
             home_path: self.xdg.home.clone(),
@@ -417,6 +419,9 @@ impl FolderRequest {
 }
 
 pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) {
+    let xdg = XdgDirs::from_home(tree.home_path.clone());
+    tree.preferences
+        .reclassify_allowed(&mut fresh, &xdg, tree.now_secs);
     tree.preferences.protect(&mut fresh);
     let mut children = std::mem::take(&mut tree.node_mut(id).children);
     if !children.is_empty() {
@@ -426,6 +431,9 @@ pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) 
             .collect();
         fresh.retain(|node| !known.contains(&node.path));
     }
+    let reclassified = fresh
+        .iter()
+        .any(|node| tree.preferences.is_not_system(&node.path));
     for mut child in fresh {
         child.id = NodeId(tree.nodes.len());
         child.parent = Some(id);
@@ -437,6 +445,9 @@ pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) 
     folder.children = children;
     folder.summarized = false;
     folder.partial_files = false;
+    if reclassified {
+        tree.refresh_quick_clean(&xdg);
+    }
 }
 
 pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
@@ -633,7 +644,7 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
     nodes
 }
 
-fn build_category_roots(
+pub(crate) fn build_category_roots(
     nodes: &[Node],
     root_id: NodeId,
     single_path_mode: bool,
@@ -775,10 +786,15 @@ impl QuickCleanContainers {
     }
 }
 
-fn collect_quick_clean(nodes: &[Node], root_id: NodeId, xdg: &XdgDirs) -> Vec<NodeId> {
+pub(crate) fn collect_quick_clean(
+    nodes: &[Node],
+    root_id: NodeId,
+    xdg: &XdgDirs,
+    prefs: &Preferences,
+) -> Vec<NodeId> {
     let containers = QuickCleanContainers::new(xdg);
     let mut out = Vec::new();
-    collect_quick_clean_rec(nodes, root_id, xdg, &containers, 0, &mut out);
+    collect_quick_clean_rec(nodes, root_id, xdg, prefs, &containers, 0, &mut out);
     out.sort_unstable_by(|a, b| nodes[b.0].size.cmp(&nodes[a.0].size));
     out
 }
@@ -787,6 +803,7 @@ fn collect_quick_clean_rec(
     nodes: &[Node],
     id: NodeId,
     xdg: &XdgDirs,
+    prefs: &Preferences,
     containers: &QuickCleanContainers,
     depth: usize,
     out: &mut Vec<NodeId>,
@@ -802,7 +819,8 @@ fn collect_quick_clean_rec(
     if depth > 0
         && node.verdict.is_reclaimable()
         && !containers.holds(nodes, node)
-        && is_bulk_mark_safe(&node.path, node.verdict, xdg)
+        && !prefs.is_excluded(&node.path)
+        && is_bulk_mark_safe_with(&node.path, node.verdict, xdg, prefs.is_not_system(&node.path))
     {
         out.push(id);
         return;
@@ -810,7 +828,7 @@ fn collect_quick_clean_rec(
 
     if node.is_dir && (depth == 0 || !is_cache_entry(&node.path, xdg)) {
         for &cid in &node.children {
-            collect_quick_clean_rec(nodes, cid, xdg, containers, depth + 1, out);
+            collect_quick_clean_rec(nodes, cid, xdg, prefs, containers, depth + 1, out);
         }
     }
 }
@@ -1255,7 +1273,7 @@ mod tests {
                         .any(|n| n.path == mixed.join("project") && !n.summarized)
                 );
             }
-            assert!(collect_quick_clean(&nodes, NodeId(0), &xdg).is_empty());
+            assert!(collect_quick_clean(&nodes, NodeId(0), &xdg, &Preferences::default()).is_empty());
         }
     }
 
@@ -1357,5 +1375,77 @@ mod tests {
             &sink,
             &ScanProgress::new()
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_listing_refreshes_quick_clean_for_not_system_children() {
+        let tmp = TestDir::new("expand-not-system");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let config = tmp.path().join("config.toml");
+        fs::write(&config, "not_system = [\"/var/git\"]\nmin_bytes = 500\n").unwrap();
+        let prefs = Preferences::load(&config, &home).unwrap();
+        let xdg = XdgDirs::from_home(home.clone());
+        let now = 1_750_000_000i64;
+
+        let make = |id: usize, parent: Option<usize>, path: &str, name: &str, size: u64, children: Vec<usize>, summarized: bool| {
+            let p = PathBuf::from(path);
+            let c = classify_path(&p, true, false, now, now, &xdg);
+            Node {
+                id: NodeId(id),
+                parent: parent.map(NodeId),
+                name: name.to_string(),
+                path: p,
+                size,
+                file_count: 1,
+                mtime_secs: now,
+                is_dir: true,
+                is_symlink: false,
+                summarized,
+                partial_files: false,
+                verdict: c.verdict,
+                category: Category::Home,
+                reason: c.reason,
+                children: children.into_iter().map(NodeId).collect(),
+                deleted: false,
+            }
+        };
+
+        let mut tree = DirTree {
+            preferences: Preferences::default(),
+            root: NodeId(0),
+            scan_path: PathBuf::from("/var/git"),
+            home_path: xdg.home.clone(),
+            single_path_mode: true,
+            nodes: vec![
+                make(0, None, "/var/git", "git", 2000, vec![1], false),
+                make(1, Some(0), "/var/git/.venv", ".venv", 2000, vec![], true),
+            ],
+            category_roots: Vec::new(),
+            quick_clean: Vec::new(),
+            system_hints: Vec::new(),
+            disk: DiskStats::default(),
+            elapsed: Duration::ZERO,
+            skipped_entries: 0,
+            now_secs: now,
+        };
+        tree.apply_preferences(prefs);
+        assert!(tree.quick_clean.is_empty());
+
+        add_listing(
+            &mut tree,
+            NodeId(1),
+            vec![
+                make(99, None, "/var/git/.venv/node_modules", "node_modules", 1500, vec![], true),
+                make(100, None, "/var/git/.venv/.next", ".next", 100, vec![], true),
+            ],
+        );
+
+        assert_eq!(tree.quick_clean.len(), 1);
+        assert_eq!(
+            tree.node(tree.quick_clean[0]).path,
+            Path::new("/var/git/.venv/node_modules")
+        );
     }
 }

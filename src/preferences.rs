@@ -1,3 +1,4 @@
+use crate::classify::{classify_path_with, is_hard_protected_system_path, is_protected_with};
 use crate::disk::XdgDirs;
 use crate::model::{DirTree, Node, Verdict};
 use serde::{Deserialize, Serialize};
@@ -18,12 +19,44 @@ pub enum SortMode {
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     exclude: Vec<PathBuf>,
+    not_system: Vec<PathBuf>,
     pub sort: SortMode,
     pub remember_sort: bool,
     min_age_days: u32,
     min_bytes: u64,
     #[serde(skip)]
     sort_path: PathBuf,
+}
+
+fn normalize_paths(raw: Vec<PathBuf>, home: &Path, field: &str) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for path in raw {
+        let path = match path.strip_prefix("~") {
+            Ok(rel) => home.join(rel),
+            Err(_) => path,
+        };
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Use absolute paths or ~/ paths without .. in {field}"),
+            ));
+        }
+        for ancestor in path.ancestors() {
+            let real = match ancestor.canonicalize() {
+                Ok(real) => real,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.is_symlink() => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if real != ancestor {
+                out.push(real.join(path.strip_prefix(ancestor).unwrap()));
+            }
+            break;
+        }
+        out.push(path);
+    }
+    Ok(out)
 }
 
 pub fn snapshot_dir(home: &Path) -> PathBuf {
@@ -60,33 +93,18 @@ impl Preferences {
             Err(e) => return Err(e),
         };
         let mut prefs: Self = toml::from_str(&text).map_err(io::Error::other)?;
-        for path in std::mem::take(&mut prefs.exclude) {
-            let path = match path.strip_prefix("~") {
-                Ok(rel) => home.join(rel),
-                Err(_) => path,
-            };
-            if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Use absolute paths or ~/ paths without .. in exclude",
-                ));
-            }
-            for ancestor in path.ancestors() {
-                let real = match ancestor.canonicalize() {
-                    Ok(real) => real,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.is_symlink() => {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                if real != ancestor {
-                    prefs
-                        .exclude
-                        .push(real.join(path.strip_prefix(ancestor).unwrap()));
-                }
-                break;
-            }
-            prefs.exclude.push(path);
+        prefs.exclude = normalize_paths(std::mem::take(&mut prefs.exclude), home, "exclude")?;
+        prefs.not_system =
+            normalize_paths(std::mem::take(&mut prefs.not_system), home, "not_system")?;
+        if prefs
+            .not_system
+            .iter()
+            .any(|p| is_hard_protected_system_path(p))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use a specific subfolder outside OS-critical directories in not_system",
+            ));
         }
         prefs.sort_path = config.with_file_name("last-sort.json");
         if prefs.remember_sort
@@ -112,16 +130,47 @@ impl Preferences {
                     && node.mtime_secs <= now - i64::from(self.min_age_days) * 86400))
     }
 
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.exclude
+            .iter()
+            .any(|p| path.starts_with(p) || p.starts_with(path))
+    }
+
+    pub fn is_not_system(&self, path: &Path) -> bool {
+        self.not_system.iter().any(|p| path.starts_with(p))
+    }
+
+    pub fn is_protected(&self, path: &Path, xdg: &XdgDirs) -> bool {
+        self.is_excluded(path) || is_protected_with(path, xdg, self.is_not_system(path))
+    }
+
+    pub(crate) fn reclassify_allowed(&self, nodes: &mut [Node], xdg: &XdgDirs, now_secs: i64) {
+        if self.not_system.is_empty() {
+            return;
+        }
+        for node in nodes {
+            if self.is_not_system(&node.path) {
+                let c = classify_path_with(
+                    &node.path,
+                    node.is_dir,
+                    node.is_symlink,
+                    node.mtime_secs,
+                    now_secs,
+                    xdg,
+                    true,
+                );
+                node.verdict = c.verdict;
+                node.reason = c.reason;
+            }
+        }
+    }
+
     pub(crate) fn protect(&self, nodes: &mut [Node]) {
         if self.exclude.is_empty() {
             return;
         }
         for node in nodes {
-            if self
-                .exclude
-                .iter()
-                .any(|p| node.path.starts_with(p) || p.starts_with(&node.path))
-            {
+            if self.is_excluded(&node.path) {
                 node.verdict = Verdict::Protected;
                 node.reason = "Locked by cleanup preferences".into();
             }
@@ -130,13 +179,43 @@ impl Preferences {
 }
 
 impl DirTree {
-    pub fn apply_preferences(&mut self, prefs: Preferences) {
-        prefs.protect(&mut self.nodes);
+    pub(crate) fn refresh_quick_clean(&mut self, xdg: &XdgDirs) {
+        self.quick_clean =
+            crate::scanner::collect_quick_clean(&self.nodes, self.root, xdg, &self.preferences);
         self.quick_clean.retain(|id| {
             let node = &self.nodes[id.0];
-            node.verdict.is_deletable() && prefs.permits_bulk(node, self.now_secs)
+            node.verdict.is_deletable() && self.preferences.permits_bulk(node, self.now_secs)
         });
-        self.preferences = prefs;
+    }
+
+    pub fn apply_preferences(&mut self, prefs: Preferences) {
+        let has_not_system = !prefs.not_system.is_empty();
+        let has_exclude = !prefs.exclude.is_empty();
+        if has_not_system || (self.single_path_mode && has_exclude) {
+            let xdg = XdgDirs::from_home(self.home_path.clone());
+            prefs.reclassify_allowed(&mut self.nodes, &xdg, self.now_secs);
+            prefs.protect(&mut self.nodes);
+            if self.single_path_mode {
+                self.category_roots = crate::scanner::build_category_roots(
+                    &self.nodes,
+                    self.root,
+                    self.single_path_mode,
+                    &xdg,
+                );
+            }
+            self.preferences = prefs;
+            if has_not_system {
+                self.refresh_quick_clean(&xdg);
+                return;
+            }
+        } else {
+            prefs.protect(&mut self.nodes);
+            self.preferences = prefs;
+        }
+        self.quick_clean.retain(|id| {
+            let node = &self.nodes[id.0];
+            node.verdict.is_deletable() && self.preferences.permits_bulk(node, self.now_secs)
+        });
     }
 }
 
