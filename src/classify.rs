@@ -386,6 +386,26 @@ pub fn is_tcc_skip_dir(path: &Path, xdg: &XdgDirs) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("photoslibrary"))
 }
 
+pub(crate) fn is_cache_entry(path: &Path, xdg: &XdgDirs) -> bool {
+    path.parent()
+        .is_some_and(|p| p == xdg.cache || p == xdg.library_caches)
+}
+
+pub(crate) fn should_summarize(
+    path: &Path,
+    depth: usize,
+    xdg: &XdgDirs,
+    exclude: Option<&Path>,
+) -> bool {
+    if depth == 0 || exclude.is_some_and(|excluded| excluded.starts_with(path)) {
+        return false;
+    }
+    if depth > 1 && path.parent().is_some_and(|p| is_cache_entry(p, xdg)) {
+        return true;
+    }
+    is_opaque_fast_sum(path, xdg)
+}
+
 pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -400,18 +420,6 @@ pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
     }
     if lower == "target" && is_rust_target(path) {
         return true;
-    }
-    if let Ok(rel) = path.strip_prefix(&xdg.cache) {
-        let mut comps = rel.components();
-        if comps.next().is_some() && comps.next().is_none() {
-            return true;
-        }
-    }
-    if let Ok(rel) = path.strip_prefix(&xdg.library_caches) {
-        let mut comps = rel.components();
-        if comps.next().is_some() && comps.next().is_none() {
-            return true;
-        }
     }
     if let Ok(rel) = path.strip_prefix(&xdg.trash_files) {
         let mut comps = rel.components();
