@@ -1,13 +1,16 @@
 use crate::classify::{is_bulk_mark_safe, is_whole_unit};
 use crate::disk::XdgDirs;
-use crate::preferences::{Preferences, SortMode};
 use crate::delete::{
     DeleteBatchOutcome, DeleteMode, DeletePlan, DeleteProgress, DeleteSummary, EffectiveAction,
     apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
 };
 use crate::format::{self, shorten_home};
-use crate::model::{Category, DirTree, NodeId, ScanProgress, Verdict};
-use crate::scanner::{LiveUpdates, ScanOptions, expand_summarized_node, scan_live};
+use crate::model::{Category, DirTree, Node, NodeId, ScanProgress, Verdict};
+use crate::preferences::{Preferences, SortMode};
+use crate::scanner::{
+    FolderRequest, LiveUpdates, ScanOptions, add_listing, expand_pool, expand_with_progress,
+    scan_live,
+};
 use crate::theme::{Theme, ThemeWatcher};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -168,10 +171,70 @@ struct ActiveScan {
     rx: Receiver<ScanNews>,
 }
 
+impl ActiveScan {
+    fn restore(&self, mut tree: DirTree, place: Place) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::clone(&self.progress);
+        thread::spawn(move || {
+            for path in place.paths() {
+                if progress.is_cancelled() {
+                    return;
+                }
+                tree.find_listing(path, |tree, id| expand_with_progress(tree, id, &progress));
+            }
+            let _ = tx.send(ScanNews::Complete(tree));
+        });
+        Self {
+            rx,
+            progress: Arc::clone(&self.progress),
+        }
+    }
+}
+
+struct ActiveListing {
+    path: PathBuf,
+    progress: Arc<ScanProgress>,
+    rx: Option<Receiver<Vec<Node>>>,
+}
+
+impl Drop for ActiveListing {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+impl ActiveListing {
+    fn start(request: FolderRequest) -> Self {
+        let path = request.path.clone();
+        let progress = Arc::new(ScanProgress::new());
+        let reader = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        expand_pool().spawn(move || {
+            if let Some(children) = request.read(&reader) {
+                let _ = tx.send(children);
+            }
+        });
+        Self {
+            path,
+            progress,
+            rx: Some(rx),
+        }
+    }
+}
+
 struct Place {
     folders: Vec<PathBuf>,
     selected: Option<PathBuf>,
     marked: Vec<(PathBuf, bool, Mark)>,
+}
+
+impl Place {
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.folders
+            .iter()
+            .chain(&self.selected)
+            .chain(self.marked.iter().map(|(path, _, _)| path))
+    }
 }
 
 struct ActiveDelete {
@@ -194,6 +257,7 @@ struct App {
     growing: bool,
     steered: bool,
     scanning: Option<ActiveScan>,
+    listing: Option<ActiveListing>,
     deleting: Option<ActiveDelete>,
     delete_queue: VecDeque<QueuedDelete>,
     in_flight_delete: HashSet<NodeId>,
@@ -239,6 +303,7 @@ impl App {
             growing: false,
             steered: false,
             scanning: None,
+            listing: None,
             deleting: None,
             delete_queue: VecDeque::new(),
             in_flight_delete: HashSet::new(),
@@ -265,6 +330,7 @@ impl App {
     }
 
     fn start_scan(&mut self) {
+        self.listing = None;
         if let Some(prev) = &self.scanning {
             prev.progress.cancel();
         }
@@ -286,22 +352,31 @@ impl App {
     }
 
     fn poll_scan(&mut self) -> bool {
-        let news = self
-            .scanning
-            .as_ref()
-            .and_then(|active| active.rx.try_iter().last());
+        let Some(active) = &self.scanning else {
+            return false;
+        };
+        let Some(news) = active.rx.try_iter().last() else {
+            return false;
+        };
         match news {
-            None => return false,
-            Some(ScanNews::Partial(tree)) => {
+            ScanNews::Partial(tree) => {
                 if self.shows_partial_trees() {
-                    self.show(tree, true);
+                    self.show(tree, true, self.place());
                 }
             }
-            Some(ScanNews::Complete(tree)) => {
+            ScanNews::Complete(tree) => {
+                let place = match self.place() {
+                    Some(place) if place.paths().any(|path| tree.needs_listing_for(path)) => {
+                        self.scanning = Some(active.restore(tree, place));
+                        return true;
+                    }
+                    place => place,
+                };
+                self.listing = None;
                 let count = tree.node(tree.root).file_count;
                 let elapsed = tree.elapsed;
                 self.scanning = None;
-                let gone = match self.show(tree, false) {
+                let gone = match self.show(tree, false, place) {
                     0 => String::new(),
                     marks => format!(" · {marks} marked item(s) no longer exist"),
                 };
@@ -327,9 +402,8 @@ impl App {
         self.tree.is_none() || self.growing
     }
 
-    fn show(&mut self, mut tree: DirTree, growing: bool) -> usize {
+    fn show(&mut self, mut tree: DirTree, growing: bool, place: Option<Place>) -> usize {
         tree.apply_preferences(self.opts.preferences.clone());
-        let place = self.place().filter(|_| self.steered);
         let earlier = self.tree.replace(tree).filter(|_| growing);
         self.growing = growing;
         match place {
@@ -359,6 +433,9 @@ impl App {
     }
 
     fn place(&self) -> Option<Place> {
+        if !self.steered {
+            return None;
+        }
         let tree = self.tree.as_ref()?;
         let path = |id: &NodeId| tree.node(*id).path.clone();
         let visible = self.visible_nodes();
@@ -382,9 +459,10 @@ impl App {
         let Some(tree) = self.tree.as_mut() else {
             return 0;
         };
-        let list = |tree: &mut DirTree, id: NodeId| match earlier {
-            Some(earlier) => tree.adopt_listing(id, earlier),
-            None => expand_summarized_node(tree, id),
+        let list = |tree: &mut DirTree, id: NodeId| {
+            if let Some(earlier) = earlier {
+                tree.adopt_listing(id, earlier);
+            }
         };
         for folder in &place.folders {
             if let Some(id) = tree.find_listing(folder, list).filter(|&id| tree.node(id).is_dir) {
@@ -1029,21 +1107,66 @@ impl App {
         let Some(id) = self.selected_node(&visible) else {
             return;
         };
-        let (is_dir, needs_expand) = match &self.tree {
-            Some(t) => {
-                let n = t.node(id);
-                (n.is_dir, n.summarized || n.partial_files)
-            }
-            None => return,
-        };
-        if is_dir {
-            if needs_expand && let Some(tree) = self.tree.as_mut() {
-                expand_summarized_node(tree, id);
-            }
+        if self.tree.as_ref().is_some_and(|tree| tree.node(id).is_dir) {
             self.nav_stack.push(id);
             self.search_query.clear();
             self.item_state.select(Some(0));
         }
+    }
+
+    fn loading_folder(&self) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|active| active.rx.is_some())
+    }
+
+    fn poll_listing(&mut self) -> bool {
+        let Some((tree, &id)) = self.tree.as_ref().zip(self.nav_stack.last()) else {
+            self.listing = None;
+            return false;
+        };
+        let node = tree.node(id);
+        if !node.needs_listing()
+            || (self.scanning.is_some() && node.summarized)
+            || self.is_in_flight(tree, id)
+        {
+            self.listing = None;
+            return false;
+        }
+        let Some(active) = self
+            .listing
+            .as_mut()
+            .filter(|active| active.path == node.path)
+        else {
+            self.listing = FolderRequest::new(tree, id).map(ActiveListing::start);
+            return true;
+        };
+        let Some(rx) = &active.rx else { return false };
+        let rows = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                active.rx = None;
+                self.set_flash(
+                    "Could not read this folder".into(),
+                    true,
+                    Duration::from_secs(3),
+                );
+                return true;
+            }
+            Ok(rows) => rows,
+        };
+        self.listing = None;
+        let selected = self.selected_node(&self.visible_nodes());
+        if let Some(tree) = &mut self.tree {
+            add_listing(tree, id, rows);
+        }
+        let visible = self.visible_nodes();
+        if let Some(index) = selected.and_then(|id| visible.iter().position(|&other| id == other)) {
+            self.item_state.select(Some(index));
+        } else {
+            self.clamp_item_selection(visible.len());
+        }
+        true
     }
 
     fn go_back(&mut self) {
@@ -1291,6 +1414,7 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
     while !app.should_quit {
         app.poll_scan();
         app.poll_delete();
+        app.poll_listing();
         if let Some(updated) = app.theme_watcher.poll_reload() {
             app.theme = updated;
         }
@@ -1305,7 +1429,7 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
         let next_frame = Instant::now() + Duration::from_millis(frame_ms);
         loop {
             let until_frame = next_frame.saturating_duration_since(Instant::now());
-            let wait = if app.scanning.is_some() {
+            let wait = if app.scanning.is_some() || app.loading_folder() {
                 until_frame.min(SCAN_RESULT_CHECK)
             } else {
                 until_frame
@@ -1316,7 +1440,10 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
                 }
                 break;
             }
-            if app.poll_scan() || Instant::now() >= next_frame {
+            if app.poll_scan()
+                || (app.loading_folder() && app.poll_listing())
+                || Instant::now() >= next_frame
+            {
                 break;
             }
         }
@@ -1787,7 +1914,20 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) 
 
     let rows: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "  (empty — press h/Esc to go back or f to clear filter)",
+            if app.loading_folder() {
+                "  Loading folder…  h/Esc to go back"
+            } else if app.listing.is_some() {
+                "  Could not read folder. Press h/Esc to go back."
+            } else if app.scanning.is_some()
+                && app
+                    .nav_stack
+                    .last()
+                    .is_some_and(|&id| tree.node(id).summarized)
+            {
+                "  Waiting for scan…  h/Esc to go back"
+            } else {
+                "  (empty — press h/Esc to go back or f to clear filter)"
+            },
             Style::default().fg(t.fg_muted),
         )))]
     } else {
@@ -2361,6 +2501,8 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::scanner::expand_summarized_node;
     use ratatui::backend::TestBackend;
 
     fn xorshift(seed: u64) -> impl FnMut() -> u64 {
@@ -2473,7 +2615,30 @@ mod tests {
     fn land_fresh_scan(app: &mut App, news: &mpsc::Sender<ScanNews>, dir: &std::path::Path) {
         news.send(ScanNews::Complete(scan_now(dir))).unwrap();
         assert!(app.poll_scan());
+        finish_scan(app);
+    }
+
+    #[cfg(unix)]
+    fn finish_scan(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.scanning.is_some() {
+            assert!(Instant::now() < deadline, "rescan timed out");
+            app.poll_scan();
+            thread::yield_now();
+        }
+        finish_listing(app);
         assert!(!app.poll_scan());
+    }
+
+    #[cfg(unix)]
+    fn finish_listing(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        app.poll_listing();
+        while app.loading_folder() {
+            assert!(Instant::now() < deadline, "listing timed out");
+            app.poll_listing();
+            thread::yield_now();
+        }
     }
 
     #[cfg(unix)]
@@ -2486,6 +2651,7 @@ mod tests {
     #[cfg(unix)]
     fn press(app: &mut App, code: KeyCode) {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        finish_listing(app);
     }
 
     #[cfg(unix)]
@@ -2631,6 +2797,122 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_summarized_folder_waits_for_the_scan_and_opens_automatically() {
+        let tmp = crate::testdir::TestDir::new("tui-wait");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app).contains("Waiting for scan"));
+        assert!(app.listing.is_none());
+        land_partial_scan(&mut app, &news, &root);
+        assert!(screen(&mut app).contains("Waiting for scan"));
+        land_fresh_scan(&mut app, &news, &root);
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("dep.js")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backing_out_drops_the_pending_or_running_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-cancel-listing");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(modules.join("dep.js"), b"d").unwrap();
+        let (mut app, news) = app_awaiting_news(&root, true);
+        land_partial_scan(&mut app, &news, &root);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Left);
+        land_fresh_scan(&mut app, &news, &root);
+        assert!(app.listing.is_none());
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.clone()]);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.poll_listing();
+        assert!(screen(&mut app).contains("Loading folder"));
+        let progress = Arc::clone(&app.listing.as_ref().unwrap().progress);
+        press(&mut app, KeyCode::Left);
+        assert!(progress.is_cancelled());
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.clone()]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("dep.js")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_waits_for_a_retry() {
+        let tmp = crate::testdir::TestDir::new("tui-retry-listing");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        std::fs::create_dir(&modules).unwrap();
+        let mut app = app_showing(&root);
+        std::fs::remove_dir(&modules).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app).contains("Could not read folder"));
+        assert!(!app.poll_listing());
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(modules.join("retry.js"), b"d").unwrap();
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(paths(&app, app.visible_nodes()), [modules.join("retry.js")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescan_follows_navigation_and_marks_made_while_restoring_another_folder() {
+        let tmp = crate::testdir::TestDir::new("tui-moving-while-restoring");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let first = root.join("a/node_modules");
+        let second = root.join("b/node_modules");
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("index.js"), b"d").unwrap();
+        }
+        let mut app = app_showing(&root);
+        for dir in [&second, &first] {
+            let tree = app.tree.as_ref().unwrap();
+            let parent = tree.find(dir.parent().unwrap()).unwrap();
+            app.nav_stack = vec![tree.root, parent];
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(paths(&app, app.visible_nodes()), [dir.join("index.js")]);
+        }
+        let news = expect_news(&mut app);
+        news.send(ScanNews::Complete(scan_now(&root))).unwrap();
+        assert!(app.poll_scan());
+        assert!(app.scanning.is_some());
+        let tree = app.tree.as_ref().unwrap();
+        app.nav_stack = vec![tree.root, tree.find(&root.join("b")).unwrap()];
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(
+            paths(&app, app.marked.keys().copied()),
+            [second.join("index.js")]
+        );
+        finish_scan(&mut app);
+        assert_eq!(paths(&app, app.visible_nodes()), [second.join("index.js")]);
+        assert_eq!(
+            paths(&app, app.marked.keys().copied()),
+            [second.join("index.js")]
+        );
+    }
+
+    #[cfg(unix)]
+    fn show_listed_modules(app: &mut App, news: &mpsc::Sender<ScanNews>, root: &std::path::Path) {
+        let modules = root.join("node_modules");
+        let mut tree = scan_now(root);
+        let id = tree.find(&modules).unwrap();
+        expand_summarized_node(&mut tree, id);
+        let pkg = tree.find(&modules.join("pkg")).unwrap();
+        expand_summarized_node(&mut tree, pkg);
+        news.send(ScanNews::Partial(tree)).unwrap();
+        assert!(app.poll_scan());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_folders_keep_their_listing_until_the_scan_ends() {
         let tmp = crate::testdir::TestDir::new("tui-partial-open");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -2639,7 +2921,7 @@ mod tests {
         std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
         std::fs::write(modules.join("dep.js"), b"d").unwrap();
         let (mut app, news) = app_awaiting_news(&root, true);
-        land_partial_scan(&mut app, &news, &root);
+        show_listed_modules(&mut app, &news, &root);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         assert_eq!(paths(&app, app.visible_nodes()), [modules.join("pkg/index.js")]);
@@ -2666,7 +2948,7 @@ mod tests {
         std::fs::write(modules.join("pkg/index.js"), vec![b'x'; 9_000]).unwrap();
         std::fs::write(modules.join("dep.js"), b"d").unwrap();
         let (mut app, news) = app_awaiting_news(&root, true);
-        land_partial_scan(&mut app, &news, &root);
+        show_listed_modules(&mut app, &news, &root);
         for key in [KeyCode::Enter, KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m'), KeyCode::Left] {
             press(&mut app, key);
         }
@@ -2693,13 +2975,20 @@ mod tests {
         let work = root.join("proj/work");
         std::fs::create_dir_all(work.join("cache")).unwrap();
         std::fs::write(work.join("cache/blob"), vec![b'x'; 9_000]).unwrap();
-        for (name, size) in [("a.txt", 2_000), ("b.txt", 1_000), ("c.txt", 500)] {
+        for (name, size) in [("a.txt", 32_000), ("b.txt", 1_000), ("c.txt", 500)] {
             std::fs::write(work.join(name), vec![b'x'; size]).unwrap();
         }
         let (mut app, news) = app_awaiting_news(&root, true);
         land_partial_scan(&mut app, &news, &root);
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Enter);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(paths(&app, app.visible_nodes()), [work.join("cache")]);
+        finish_listing(&mut app);
+        let visible = app.visible_nodes();
+        assert_eq!(
+            paths(&app, app.selected_node(&visible)),
+            [work.join("cache")]
+        );
         let listed = paths(&app, app.visible_nodes());
         assert_eq!(listed, ["a.txt", "b.txt", "c.txt", "cache"].map(|name| work.join(name)));
 

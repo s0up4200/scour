@@ -191,7 +191,6 @@ pub fn compare(opts: &ScanOptions, state: &Path, dry_run: bool, top: usize) -> i
             include_system: false,
         },
         Arc::clone(&progress),
-        None,
         excluded.as_deref(),
     );
     if tree.skipped_entries > 0 || !tree.node(tree.root).is_dir {

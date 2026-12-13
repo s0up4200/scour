@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const NO_PARENT: usize = usize::MAX;
 pub(crate) const MAX_DEPTH: usize = 64;
+const EXTRA_CACHE_ROWS: usize = 4096;
 
 pub(crate) fn io_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
@@ -168,6 +169,7 @@ pub(crate) struct NodeSink {
     first_id: usize,
     next_id: AtomicUsize,
     nodes: Mutex<Vec<RawNode>>,
+    cache_rows_left: Option<Mutex<usize>>,
 }
 
 impl NodeSink {
@@ -176,7 +178,34 @@ impl NodeSink {
             first_id,
             next_id: AtomicUsize::new(first_id),
             nodes: Mutex::new(Vec::new()),
+            cache_rows_left: None,
         }
+    }
+
+    fn for_browsing() -> Self {
+        Self {
+            cache_rows_left: Some(Mutex::new(EXTRA_CACHE_ROWS)),
+            ..Self::starting_at(0)
+        }
+    }
+
+    pub(crate) fn browsing(&self) -> bool {
+        self.cache_rows_left.is_some()
+    }
+
+    pub(crate) fn reserve_cache_rows(&self, count: usize) -> bool {
+        let Some(left) = &self.cache_rows_left else {
+            return false;
+        };
+        if count == 0 {
+            return true;
+        }
+        let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+        if count > *left {
+            return false;
+        }
+        *left -= count;
+        true
     }
 
     pub(crate) fn reserve_ids(&self, count: usize) -> usize {
@@ -236,7 +265,7 @@ impl ScanTarget {
 }
 
 pub fn scan(opts: &ScanOptions, progress: Arc<ScanProgress>) -> DirTree {
-    scan_live(opts, progress, None)
+    scan_excluding(opts, progress, None)
 }
 
 pub struct LiveUpdates<'a> {
@@ -285,18 +314,26 @@ pub fn scan_live(
     progress: Arc<ScanProgress>,
     live: Option<LiveUpdates<'_>>,
 ) -> DirTree {
-    scan_excluding(opts, progress, live, None)
+    scan_with(opts, progress, live, None, NodeSink::for_browsing())
 }
 
 pub(crate) fn scan_excluding(
     opts: &ScanOptions,
     progress: Arc<ScanProgress>,
+    exclude: Option<&Path>,
+) -> DirTree {
+    scan_with(opts, progress, None, exclude, NodeSink::starting_at(0))
+}
+
+fn scan_with(
+    opts: &ScanOptions,
+    progress: Arc<ScanProgress>,
     live: Option<LiveUpdates<'_>>,
     exclude: Option<&Path>,
+    sink: NodeSink,
 ) -> DirTree {
     let xdg = XdgDirs::detect();
     let target = ScanTarget::of(opts, &xdg);
-    let sink = NodeSink::starting_at(0);
     let scanned = Scanned {
         root: NodeId(sink.reserve_ids(1)),
         target: &target,
@@ -339,39 +376,78 @@ pub(crate) fn scan_excluding(
     scanned.tree(nodes, system_hints)
 }
 
-pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
-    let node = &tree.nodes[id.0];
-    let was_summarized = node.summarized;
-    if (!was_summarized && !node.partial_files) || !node.is_dir || node.deleted {
-        return;
-    }
-    let xdg = XdgDirs::from_home(tree.home_path.clone());
-    let known_names: Option<HashSet<String>> = (!was_summarized).then(|| {
-        node.children
-            .iter()
-            .map(|&cid| tree.nodes[cid.0].name.clone())
-            .collect()
-    });
+pub(crate) struct FolderRequest {
+    pub path: PathBuf,
+    known: Option<HashSet<String>>,
+    home: PathBuf,
+    now: i64,
+}
 
-    let sink = NodeSink::starting_at(tree.nodes.len());
-    let listed = walk::expand(&node.path, id.0, known_names.as_ref(), &sink);
-    tree.nodes[id.0].summarized = false;
-    tree.nodes[id.0].partial_files = false;
-    if !listed {
-        return;
+impl FolderRequest {
+    pub fn new(tree: &DirTree, id: NodeId) -> Option<Self> {
+        let node = tree.node(id);
+        if !node.needs_listing() {
+            return None;
+        }
+        let known = (!node.summarized).then(|| {
+            node.children
+                .iter()
+                .map(|&child| tree.node(child).name.clone())
+                .collect()
+        });
+        Some(Self {
+            path: node.path.clone(),
+            known,
+            home: tree.home_path.clone(),
+            now: tree.now_secs,
+        })
     }
 
-    let mut fresh = assemble_on(expand_pool(), sink, &xdg, tree.now_secs);
+    pub fn read(self, progress: &ScanProgress) -> Option<Vec<Node>> {
+        let sink = NodeSink::starting_at(0);
+        if progress.is_cancelled()
+            || !walk::expand(&self.path, NO_PARENT, self.known.as_ref(), &sink, progress)
+            || progress.is_cancelled()
+        {
+            return None;
+        }
+        let xdg = XdgDirs::from_home(self.home);
+        Some(assemble_on(expand_pool(), sink, &xdg, self.now))
+    }
+}
+
+pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) {
     tree.preferences.protect(&mut fresh);
-    let mut child_ids = if was_summarized {
-        Vec::new()
-    } else {
-        std::mem::take(&mut tree.nodes[id.0].children)
-    };
-    child_ids.extend(fresh.iter().map(|n| n.id));
-    tree.nodes.extend(fresh);
-    child_ids.sort_by(|a, b| tree.nodes[b.0].size.cmp(&tree.nodes[a.0].size));
-    tree.nodes[id.0].children = child_ids;
+    let mut children = std::mem::take(&mut tree.node_mut(id).children);
+    if !children.is_empty() {
+        let known: HashSet<_> = children
+            .iter()
+            .map(|&child| &tree.node(child).path)
+            .collect();
+        fresh.retain(|node| !known.contains(&node.path));
+    }
+    for mut child in fresh {
+        child.id = NodeId(tree.nodes.len());
+        child.parent = Some(id);
+        children.push(child.id);
+        tree.nodes.push(child);
+    }
+    children.sort_by_key(|&child| std::cmp::Reverse(tree.node(child).size));
+    let folder = tree.node_mut(id);
+    folder.children = children;
+    folder.summarized = false;
+    folder.partial_files = false;
+}
+
+pub fn expand_summarized_node(tree: &mut DirTree, id: NodeId) {
+    expand_with_progress(tree, id, &ScanProgress::new());
+}
+
+pub(crate) fn expand_with_progress(tree: &mut DirTree, id: NodeId, progress: &ScanProgress) {
+    if let Some(request) = FolderRequest::new(tree, id) {
+        let children = request.read(progress).unwrap_or_default();
+        add_listing(tree, id, children);
+    }
 }
 
 const PARTIAL_TREE_REST: u32 = 4;
@@ -1046,7 +1122,81 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cache_entries_keep_one_level_of_directory_totals() {
+    fn extra_cache_rows_over_budget_still_contribute_to_totals() {
+        let tmp = TestDir::new("cache-budget");
+        let mut xdg = fake_xdg();
+        xdg.cache = tmp.path().join("custom-cache");
+        let project = xdg.cache.join("tool/project");
+        fs::create_dir_all(project.join("one")).unwrap();
+        fs::create_dir(project.join("two")).unwrap();
+        fs::write(project.join("two/blob"), vec![1; 8192]).unwrap();
+        fs::write(project.join("direct"), vec![1; 8192]).unwrap();
+        for scan in [crate::walk::scan, crate::walk_std::scan] {
+            let sink = NodeSink::for_browsing();
+            assert!(sink.reserve_cache_rows(EXTRA_CACHE_ROWS - 1));
+            let id = sink.reserve_ids(1);
+            scan(
+                &xdg.cache,
+                &xdg,
+                &sink,
+                id,
+                &ScanProgress::new(),
+                false,
+                None,
+            );
+            assert!(sink.reserve_cache_rows(1));
+            assert!(!sink.reserve_cache_rows(1));
+            let nodes = assemble(sink, &xdg, 0);
+            let project = nodes.iter().find(|n| n.path == project).unwrap();
+            assert!(project.summarized && project.children.is_empty());
+            assert_eq!(project.file_count, 2);
+            assert_eq!(nodes[id].file_count, 2);
+            assert!(project.size > 0);
+            assert_eq!(project.size, nodes[id].size);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_files_do_not_use_the_last_cache_directory_slot() {
+        let tmp = TestDir::new("cache-direct-files");
+        let mut xdg = fake_xdg();
+        xdg.cache = tmp.path().join("custom-cache");
+        let project = xdg.cache.join("tool/project");
+        fs::create_dir_all(project.join("subdir")).unwrap();
+        fs::write(project.join("subdir/child"), vec![1; 8192]).unwrap();
+        for n in 0..300 {
+            fs::write(project.join(format!("{n}.pkg")), b"x").unwrap();
+        }
+        for scan in [crate::walk::scan, crate::walk_std::scan] {
+            let read = |sink: NodeSink| {
+                let id = sink.reserve_ids(1);
+                scan(
+                    &xdg.cache,
+                    &xdg,
+                    &sink,
+                    id,
+                    &ScanProgress::new(),
+                    false,
+                    None,
+                );
+                assemble(sink, &xdg, 0)
+            };
+            let sink = NodeSink::for_browsing();
+            assert!(sink.reserve_cache_rows(EXTRA_CACHE_ROWS - 1));
+            let nodes = read(sink);
+            let folder = nodes.iter().find(|n| n.path == project).unwrap();
+            assert!(!folder.summarized && folder.partial_files);
+            assert_eq!(folder.children.len(), 1);
+            assert_eq!(nodes[folder.children[0].0].name, "subdir");
+            assert_eq!(folder.file_count, 301);
+            assert_eq!(nodes[0].size, read(NodeSink::starting_at(0))[0].size);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_entries_keep_two_levels_of_directory_totals() {
         let tmp = TestDir::new("cache-listing");
         let root = tmp.path();
         let mut xdg = fake_xdg();
@@ -1064,13 +1214,13 @@ mod tests {
         }
 
         for scan in [crate::walk::scan, crate::walk_std::scan] {
-            let read = |path: &Path| {
-                let sink = NodeSink::starting_at(0);
+            let read = |path: &Path, sink: NodeSink| {
                 let id = sink.reserve_ids(1);
                 scan(path, &xdg, &sink, id, &ScanProgress::new(), false, None);
                 assemble(sink, &xdg, 0)
             };
-            let nodes = read(root);
+            let nodes = read(root, NodeSink::for_browsing());
+            let report = read(root, NodeSink::starting_at(0));
             for cache in [&xdg.cache, &xdg.library_caches] {
                 let scratch = cache.join("agent-scratch");
                 let folder = nodes.iter().find(|n| n.path == scratch).unwrap();
@@ -1078,18 +1228,32 @@ mod tests {
                 assert_eq!(folder.children.len(), 2);
                 let build = &nodes[folder.children[0].0];
                 assert_eq!(build.name, "build");
-                assert!(build.summarized && build.children.is_empty());
+                assert!(!build.summarized && build.children.len() == 1);
+                let deep = &nodes[build.children[0].0];
+                assert_eq!(deep.name, "deep");
+                assert!(deep.summarized && deep.children.is_empty());
+                assert_eq!((deep.file_count, deep.size), (1, build.size));
                 assert_eq!((build.file_count, folder.file_count), (1, 1));
                 assert!(build.size > 0);
                 assert_eq!(build.size, folder.size);
-                let direct = read(&scratch);
+                let folded = report.iter().find(|n| n.path == build.path).unwrap();
+                assert!(folded.summarized && folded.children.is_empty());
+                assert_eq!(
+                    (folded.size, folded.file_count),
+                    (build.size, build.file_count)
+                );
+                let direct = read(&scratch, NodeSink::for_browsing());
                 assert!(direct.iter().any(|n| n.path == scratch.join("build/deep")));
 
                 let mixed = cache.join(".claude");
                 let folder = nodes.iter().find(|n| n.path == mixed).unwrap();
                 assert_eq!(folder.file_count, 2);
                 assert!(!folder.summarized);
-                assert!(nodes.iter().any(|n| n.path == mixed.join("project") && n.summarized));
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|n| n.path == mixed.join("project") && !n.summarized)
+                );
             }
             assert!(collect_quick_clean(&nodes, NodeId(0), &xdg).is_empty());
         }
@@ -1147,11 +1311,11 @@ mod tests {
         fs::write(root.join("readme"), b"r").unwrap();
         fs::write(root.join("known"), b"k").unwrap();
 
-        type Expand = fn(&Path, usize, Option<&HashSet<String>>, &NodeSink) -> bool;
+        type Expand = fn(&Path, usize, Option<&HashSet<String>>, &NodeSink, &ScanProgress) -> bool;
         let known = HashSet::from(["known".to_string()]);
         let listed = |expand: Expand, known_names: Option<&HashSet<String>>| {
             let sink = NodeSink::starting_at(1);
-            assert!(expand(root, 0, known_names, &sink));
+            assert!(expand(root, 0, known_names, &sink, &ScanProgress::new()));
             let mut entries: Vec<(String, bool, u64, bool)> = assemble(sink, &fake_xdg(), 0)
                 .into_iter()
                 .map(|n| (n.name, n.is_dir, n.file_count, n.summarized))
@@ -1179,7 +1343,19 @@ mod tests {
 
         let gone = root.join("gone");
         let sink = NodeSink::starting_at(1);
-        assert!(!crate::walk::expand(&gone, 0, None, &sink));
-        assert!(!crate::walk_std::expand(&gone, 0, None, &sink));
+        assert!(!crate::walk::expand(
+            &gone,
+            0,
+            None,
+            &sink,
+            &ScanProgress::new()
+        ));
+        assert!(!crate::walk_std::expand(
+            &gone,
+            0,
+            None,
+            &sink,
+            &ScanProgress::new()
+        ));
     }
 }

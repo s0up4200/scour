@@ -1,4 +1,4 @@
-use crate::classify::should_summarize;
+use crate::classify::{DirectoryScan, directory_scan};
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
 use crate::scanner::{
@@ -59,7 +59,14 @@ impl Walk<'_> {
             node.file_count = 1;
             return self.sink.push(node);
         }
-        if should_summarize(&node.path, depth, self.xdg, self.exclude) {
+        let mode = directory_scan(
+            &node.path,
+            depth,
+            self.xdg,
+            self.exclude,
+            self.sink.browsing(),
+        );
+        if mode == DirectoryScan::Summarize {
             let total = Arc::new(SumAcc::default());
             node.summarize_into(&total);
             let path = node.path.clone();
@@ -85,6 +92,10 @@ impl Walk<'_> {
                 subdirs.push(entry.path());
                 continue;
             }
+            if mode == DirectoryScan::CacheListing && entry_type.is_symlink() {
+                node.file_count += 1;
+                continue;
+            }
             let Ok(entry_meta) = entry.metadata() else {
                 continue;
             };
@@ -92,6 +103,9 @@ impl Walk<'_> {
             node.mtime_secs = node.mtime_secs.max(mtime);
             node.size = node.size.saturating_add(entry_meta.len());
             node.file_count += 1;
+            if mode == DirectoryScan::CacheListing {
+                continue;
+            }
             files.push(RawNode::file(
                 id,
                 entry.file_name().to_string_lossy().into_owned(),
@@ -103,6 +117,18 @@ impl Walk<'_> {
         }
         progress.files.fetch_add(node.file_count, Ordering::Relaxed);
         progress.bytes.fetch_add(node.size, Ordering::Relaxed);
+        if mode == DirectoryScan::CacheListing && !self.sink.reserve_cache_rows(subdirs.len()) {
+            let total = Arc::new(SumAcc::default());
+            total.add(node.size, node.file_count, node.mtime_secs);
+            node.summarize_into(&total);
+            self.sink.push(node);
+            for sub in subdirs {
+                let total = Arc::clone(&total);
+                scope.spawn(move |scope| self.sum(scope, sub, total, depth + 1));
+            }
+            return;
+        }
+        node.partial_files = mode == DirectoryScan::CacheListing && node.file_count > 0;
         self.sink.push_with_files(node, files);
 
         let first_id = self.sink.reserve_ids(subdirs.len());
@@ -178,22 +204,25 @@ pub(crate) fn expand(
     parent_id: usize,
     known_names: Option<&HashSet<String>>,
     sink: &NodeSink,
+    progress: &ScanProgress,
 ) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
     let was_summarized = known_names.is_none();
     let xdg = XdgDirs::from_home(PathBuf::new());
-    let progress = ScanProgress::new();
     let walk = Walk {
         exclude: None,
         xdg: &xdg,
         sink,
-        progress: &progress,
+        progress,
     };
     expand_pool().install(|| {
         rayon::scope(|scope| {
             for entry in entries.flatten() {
+                if progress.is_cancelled() {
+                    break;
+                }
                 let Ok(entry_type) = entry.file_type() else {
                     continue;
                 };

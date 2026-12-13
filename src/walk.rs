@@ -1,6 +1,6 @@
 use crate::classify::{
-    is_agent_container_name, is_cache_entry, is_installer_name, is_tcc_skip_dir,
-    should_summarize, system_hint_targets, system_reason,
+    DirectoryScan, directory_scan, is_agent_container_name, is_cache_entry, is_installer_name,
+    is_tcc_skip_dir, system_hint_targets, system_reason,
 };
 use crate::disk::XdgDirs;
 use crate::model::{ScanProgress, SystemHint};
@@ -533,6 +533,17 @@ impl<'a> Volume<'a> {
         }
         let mut listing = Listing::new(self, None, 0);
         listing.list(&dir);
+        self.sum_listing(scope, dir, total, depth, listing);
+    }
+
+    fn sum_listing(
+        &'a self,
+        scope: &rayon::Scope<'a>,
+        dir: OpenDir,
+        total: Arc<SumAcc>,
+        depth: usize,
+        listing: Listing<'_>,
+    ) {
         let Listing {
             tallier,
             names,
@@ -595,6 +606,9 @@ impl<'a> Volume<'a> {
         id: usize,
         parent_id: usize,
     ) {
+        if self.cancelled() {
+            return;
+        }
         let name = parent.name(sub);
         let mut node = RawNode::placeholder(
             id,
@@ -756,16 +770,16 @@ enum FanoutInto<'a> {
     Total(Arc<SumAcc>),
     Node {
         sink: &'a NodeSink,
-        id: usize,
+        file_parent: Option<usize>,
         parts: Mutex<NodeParts>,
     },
 }
 
 impl<'a> FanoutInto<'a> {
-    fn node(sink: &'a NodeSink, node: RawNode, listed: Tally) -> Self {
+    fn node(sink: &'a NodeSink, node: RawNode, listed: Tally, file_parent: Option<usize>) -> Self {
         Self::Node {
             sink,
-            id: node.id,
+            file_parent,
             parts: Mutex::new(NodeParts {
                 node: Some(node),
                 tallies: vec![(0, listed)],
@@ -806,13 +820,16 @@ impl<'a> Fanout<'a> {
         let volume = self.volume;
         let parent = &*self.parent;
         let keep = match &self.into {
-            FanoutInto::Total(_) => None,
-            FanoutInto::Node { id, .. } => Some(Keep {
+            FanoutInto::Node {
+                file_parent: Some(id),
+                ..
+            } => Some(Keep {
                 parent: *id,
                 path: &parent.path,
                 all: false,
                 known: None,
             }),
+            _ => None,
         };
         let mut tallier = Tallier {
             volume,
@@ -1061,15 +1078,40 @@ impl<'a> Tree<'a> {
         if volume.cancelled() || depth >= MAX_DEPTH {
             return self.sink.push(node);
         }
-        let keep_all = self.keeps_all_files(&node, depth);
-        let keep = Keep {
-            parent: node.id,
+        let mode = directory_scan(
+            &node.path,
+            depth,
+            self.xdg,
+            self.exclude,
+            self.sink.browsing(),
+        );
+        if mode == DirectoryScan::Summarize {
+            let total = Arc::new(SumAcc::default());
+            let mut node = node;
+            node.mtime_secs = dir.mtime;
+            node.summarize_into(&total);
+            self.sink.push(node);
+            return volume.sum_dir(scope, dir, total, depth);
+        }
+        let file_parent = (mode == DirectoryScan::List).then_some(node.id);
+        let keep_all = file_parent.is_some() && self.keeps_all_files(&node, depth);
+        let keep = file_parent.map(|parent| Keep {
+            parent,
             path: &node.path,
             all: keep_all,
             known: None,
-        };
-        let mut listing = Listing::new(volume, Some(keep), dir.mtime);
+        });
+        let mut listing = Listing::new(volume, keep, dir.mtime);
         listing.list(&dir);
+        if mode == DirectoryScan::CacheListing && !self.sink.reserve_cache_rows(listing.subs.len())
+        {
+            let total = Arc::new(SumAcc::default());
+            let mut folder = node.clone();
+            folder.mtime_secs = dir.mtime;
+            folder.summarize_into(&total);
+            self.sink.push(folder);
+            return volume.sum_listing(scope, dir, total, depth, listing);
+        }
         let Listing {
             tallier,
             names,
@@ -1091,7 +1133,7 @@ impl<'a> Tree<'a> {
         if spilled.is_empty() {
             tally.settle_into(self.sink, node, keep_all);
         } else {
-            let into = FanoutInto::node(self.sink, node, tally);
+            let into = FanoutInto::node(self.sink, node, tally, file_parent);
             Fanout::start(scope, volume, &parent, spilled, into);
         }
         let Some((&last, rest)) = subs.split_last() else {
@@ -1146,13 +1188,6 @@ impl<'a> Tree<'a> {
             }
         };
         drop(parent);
-        if should_summarize(&node.path, depth, self.xdg, self.exclude) {
-            let total = Arc::new(SumAcc::default());
-            node.mtime_secs = dir.mtime;
-            node.summarize_into(&total);
-            self.sink.push(node);
-            return volume.sum_dir(scope, dir, total, depth);
-        }
         self.scan_dir(scope, dir, node, depth);
     }
 }
@@ -1276,14 +1311,14 @@ pub(crate) fn expand(
     parent_id: usize,
     known_names: Option<&HashSet<String>>,
     sink: &NodeSink,
+    progress: &ScanProgress,
 ) -> bool {
     let Ok(fd) = open_dir_path(path, false) else {
         return false;
     };
     let was_summarized = known_names.is_none();
-    let progress = ScanProgress::new();
     let stat = fstat(&fd).ok();
-    let (volume, dir) = Volume::rooted_at(fd, stat, &progress, false);
+    let (volume, dir) = Volume::rooted_at(fd, stat, progress, false);
 
     let keep = Keep {
         parent: parent_id,
@@ -1293,6 +1328,9 @@ pub(crate) fn expand(
     };
     let mut listing = Listing::new(&volume, Some(keep), 0);
     listing.list(&dir);
+    if progress.is_cancelled() {
+        return false;
+    }
     let Listing {
         tallier,
         names,
@@ -1322,6 +1360,9 @@ pub(crate) fn expand(
     expand_pool().install(|| {
         rayon::scope(|scope| {
             for (offset, &sub) in subs.iter().enumerate() {
+                if progress.is_cancelled() {
+                    break;
+                }
                 let parent = Arc::clone(&parent);
                 scope.spawn(move |scope| {
                     let id = first_sub_id + offset;

@@ -391,19 +391,41 @@ pub(crate) fn is_cache_entry(path: &Path, xdg: &XdgDirs) -> bool {
         .is_some_and(|p| p == xdg.cache || p == xdg.library_caches)
 }
 
-pub(crate) fn should_summarize(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryScan {
+    List,
+    CacheListing,
+    Summarize,
+}
+
+pub(crate) fn directory_scan(
     path: &Path,
     depth: usize,
     xdg: &XdgDirs,
     exclude: Option<&Path>,
-) -> bool {
+    browsing: bool,
+) -> DirectoryScan {
     if depth == 0 || exclude.is_some_and(|excluded| excluded.starts_with(path)) {
-        return false;
+        return DirectoryScan::List;
     }
     if depth > 1 && path.parent().is_some_and(|p| is_cache_entry(p, xdg)) {
-        return true;
+        return if browsing && !is_opaque_fast_sum(path, xdg) {
+            DirectoryScan::CacheListing
+        } else {
+            DirectoryScan::Summarize
+        };
     }
-    is_opaque_fast_sum(path, xdg)
+    let below_cache = browsing
+        && depth > 2
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|p| is_cache_entry(p, xdg));
+    if below_cache || is_opaque_fast_sum(path, xdg) {
+        DirectoryScan::Summarize
+    } else {
+        DirectoryScan::List
+    }
 }
 
 pub fn is_opaque_fast_sum(path: &Path, xdg: &XdgDirs) -> bool {
