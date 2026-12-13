@@ -638,7 +638,7 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
     nodes
 }
 
-fn build_category_roots(
+pub(crate) fn build_category_roots(
     nodes: &[Node],
     root_id: NodeId,
     single_path_mode: bool,

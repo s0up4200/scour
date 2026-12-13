@@ -1773,6 +1773,11 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
 
     assert_eq!(tree.node(NodeId(2)).verdict, Verdict::Protected);
     assert_eq!(tree.node(NodeId(5)).verdict, Verdict::System);
+    tree.category_roots = vec![
+        (Category::Home, vec![NodeId(1), NodeId(3)]),
+        (Category::Dev, vec![]),
+        (Category::System, vec![NodeId(5)]),
+    ];
     tree.apply_preferences(prefs);
 
     assert_eq!(tree.node(NodeId(0)).verdict, Verdict::Protected);
@@ -1782,6 +1787,9 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     assert_eq!(tree.node(NodeId(4)).verdict, Verdict::Protected);
     assert_eq!(tree.node(NodeId(5)).verdict, Verdict::Junk);
     assert_eq!(tree.quick_clean, vec![NodeId(2), NodeId(5)]);
+    assert_eq!(tree.category_items(Category::Dev), &[NodeId(5)]);
+    assert!(tree.category_items(Category::System).is_empty());
+    assert_eq!(tree.category_items(Category::Home), &[NodeId(1), NodeId(3)]);
     assert_eq!(
         effective_action(&tree, NodeId(2), DeleteMode::Smart),
         EffectiveAction::Permanent

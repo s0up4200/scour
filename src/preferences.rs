@@ -181,12 +181,23 @@ impl Preferences {
 impl DirTree {
     pub fn apply_preferences(&mut self, prefs: Preferences) {
         let has_not_system = !prefs.not_system.is_empty();
-        if has_not_system {
+        let has_exclude = !prefs.exclude.is_empty();
+        if has_not_system || (self.single_path_mode && has_exclude) {
             let xdg = XdgDirs::from_home(self.home_path.clone());
             prefs.reclassify_allowed(&mut self.nodes, &xdg, self.now_secs);
             prefs.protect(&mut self.nodes);
-            self.quick_clean =
-                crate::scanner::collect_quick_clean(&self.nodes, self.root, &xdg, &prefs);
+            if has_not_system {
+                self.quick_clean =
+                    crate::scanner::collect_quick_clean(&self.nodes, self.root, &xdg, &prefs);
+            }
+            if self.single_path_mode {
+                self.category_roots = crate::scanner::build_category_roots(
+                    &self.nodes,
+                    self.root,
+                    self.single_path_mode,
+                    &xdg,
+                );
+            }
         } else {
             prefs.protect(&mut self.nodes);
         }
