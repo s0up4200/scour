@@ -1934,3 +1934,58 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     assert_eq!(plan.items.len(), 2);
     assert!(plan.items.iter().all(|item| item.action == EffectiveAction::Permanent));
 }
+
+#[cfg(unix)]
+#[test]
+fn expanded_folder_deletion_handles_external_and_internal_hardlinks_together() {
+    let tmp = TempDir::new("expand-ext-and-int-links");
+    let outside = tmp.path().join("outside");
+    let scan_root = tmp.path().join("scan");
+    let nm = scan_root.join("node_modules");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(nm.join("ext_pkg")).unwrap();
+    fs::create_dir_all(nm.join("int_a")).unwrap();
+    fs::create_dir_all(nm.join("int_b")).unwrap();
+
+    // External-only hardlink (other link outside scanned folder -> single_seen in scan)
+    let ext_src = outside.join("ext.bin");
+    fs::write(&ext_src, vec![1u8; 65536]).unwrap();
+    fs::hard_link(&ext_src, nm.join("ext_pkg/ext.bin")).unwrap();
+
+    // Internal hardlink (both links inside node_modules -> multi_seen in scan, drops at node_modules)
+    let int_src = nm.join("int_a/int.bin");
+    fs::write(&int_src, vec![2u8; 32768]).unwrap();
+    fs::hard_link(&int_src, nm.join("int_b/int.bin")).unwrap();
+
+    let mut tree = scan_path(&scan_root);
+    let nm_id = tree.find(&nm).expect("node_modules");
+    let ext_size = tree.node(nm_id).shared.bytes();
+    let total_size = tree.node(nm_id).size;
+    assert!(ext_size >= 65536, "external link must be marked shared");
+    assert!(
+        total_size >= ext_size + 32768,
+        "node_modules size must include internal link once plus external link"
+    );
+
+    expand_summarized_node(&mut tree, nm_id);
+    let ext_pkg = tree.find(&nm.join("ext_pkg")).expect("ext_pkg");
+    let int_a = tree.find(&nm.join("int_a")).expect("int_a");
+    let int_b = tree.find(&nm.join("int_b")).expect("int_b");
+    assert_eq!(tree.node(ext_pkg).shared.bytes(), ext_size);
+    assert!(tree.node(int_a).shared.bytes() >= 32768);
+    assert!(tree.node(int_b).shared.bytes() >= 32768);
+
+    // Deleting ext_pkg must subtract ext_size from node_modules and scan_root, leaving int_a/int_b intact.
+    let freed_ext = tree.mark_node_deleted(ext_pkg);
+    assert_eq!(freed_ext, 0);
+    assert_eq!(tree.node(nm_id).shared.bytes(), 0);
+    assert_eq!(tree.node(nm_id).size, total_size - ext_size);
+    assert_eq!(tree.node(tree.root).shared.bytes(), 0);
+    assert_eq!(tree.node(tree.root).size, total_size - ext_size);
+
+    // Deleting int_a permanently frees 0 bytes and drops int_b's shared marker (last remaining link).
+    let freed_int_a = tree.mark_node_deleted(int_a);
+    assert_eq!(freed_int_a, 0);
+    assert_eq!(tree.node(int_b).shared.bytes(), 0);
+    assert_eq!(tree.node(nm_id).size, total_size - ext_size);
+}

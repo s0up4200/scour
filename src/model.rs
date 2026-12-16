@@ -1,6 +1,6 @@
-use crate::links::{Selection, SharedLinks};
+use crate::links::{DuplicateTracker, Selection, SharedLinks, summarize_selection};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -318,10 +318,10 @@ impl DirTree {
                 .category_roots
                 .iter()
                 .flat_map(|(_, ids)| ids)
-                .filter(|&&id| self.node(id).shared.bytes() > 0)
+                .filter(|&&id| self.node(id).shared.has_entries())
                 .nth(1)
                 .is_some();
-            let mut counted = HashSet::new();
+            let mut counted = DuplicateTracker::new();
             for &(category, ref ids) in &self.category_roots {
                 if category == Category::System {
                     continue;
@@ -330,7 +330,7 @@ impl DirTree {
                     let node = self.node(id);
                     if !node.deleted {
                         let duplicate = if multiple {
-                            node.shared.duplicate_bytes(&mut counted)
+                            counted.duplicate_bytes(&node.shared)
                         } else {
                             0
                         };
@@ -356,18 +356,10 @@ impl DirTree {
     }
 
     pub(crate) fn selection(&self, ids: impl IntoIterator<Item = NodeId>) -> Selection {
-        let mut exclusive = 0u64;
-        let shared = ids.into_iter().map(|id| {
+        summarize_selection(ids.into_iter().map(|id| {
             let node = self.node(id);
-            exclusive = exclusive.saturating_add(node.size.saturating_sub(node.shared.bytes()));
-            node.shared.clone()
-        });
-        let mut size = 0;
-        let shared = SharedLinks::combine(Default::default(), shared, &mut size);
-        Selection {
-            size: size.saturating_add(exclusive),
-            shared: shared.bytes(),
-        }
+            (node.size, &node.shared)
+        }))
     }
 
     pub fn quick_clean_total(&self) -> u64 {
@@ -457,29 +449,37 @@ impl DirTree {
                 removed.shared.count_removed(&mut unlinked);
             }
             let exclusive = removed.size.saturating_sub(removed.shared.bytes());
+            let removed_ext = removed.shared.ext_bytes();
             let files = removed.file_count;
             let parent = removed.parent;
             let mut folder = parent;
             while let Some(shrunk) = folder {
-                let (reorder, shared) = changed.entry(shrunk).or_insert((false, Vec::new()));
+                let (reorder, ext, shared) =
+                    changed.entry(shrunk).or_insert((false, 0u64, Vec::new()));
                 *reorder |= Some(shrunk) != parent;
-                shared.extend_from_slice(self.node(id).shared.entries());
+                *ext = ext.saturating_add(removed_ext);
+                self.node(id).shared.collect_removed(shared);
                 let node = self.node_mut(shrunk);
                 node.size = node.size.saturating_sub(exclusive);
                 node.file_count = node.file_count.saturating_sub(files);
                 folder = node.parent;
             }
         }
-        for (&id, (_, removed)) in &changed {
+        for (&id, &(_, ext, ref removed)) in &changed {
             let node = self.node_mut(id);
+            node.shared.remove_external(ext, &mut node.size);
             node.shared.remove(removed, &mut node.size);
         }
         if !unlinked.is_empty() {
-            for node in self.nodes.iter_mut().filter(|n| !n.deleted) {
-                node.shared.unlink(&unlinked);
-            }
+            SharedLinks::unlink_all(
+                self.nodes
+                    .iter_mut()
+                    .filter(|n| !n.deleted)
+                    .map(|n| &mut n.shared),
+                &unlinked,
+            );
         }
-        for (folder, (reorder, _)) in changed {
+        for (folder, (reorder, _, _)) in changed {
             self.refresh_children(folder, reorder);
         }
     }
