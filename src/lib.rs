@@ -6,6 +6,7 @@ pub mod delete;
 pub mod developer;
 pub mod disk;
 pub mod format;
+mod links;
 pub mod model;
 pub mod plain;
 pub mod preferences;

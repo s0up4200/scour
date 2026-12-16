@@ -740,7 +740,136 @@ fn allocated_bytes(path: &Path) -> u64 {
 
 #[cfg(unix)]
 #[test]
-fn hardlink_listed_after_its_first_link_adds_a_file_but_no_bytes_and_keeps_the_mtime() {
+fn quick_clean_keeps_both_folders_sharing_hardlinks_and_counts_the_data_once() {
+    let tmp = TempDir::new("shared-clean");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let folders = [root.join("a/node_modules"), root.join("b/node_modules")];
+    for folder in &folders {
+        fs::create_dir_all(folder.join("pkg")).unwrap();
+    }
+    let file = folders[0].join("pkg/big");
+    fs::write(&file, vec![1; 300_000]).unwrap();
+    fs::hard_link(&file, folders[1].join("pkg/big")).unwrap();
+    let bytes = allocated_bytes(&file);
+    assert!(bytes > 0);
+    for _ in 0..4 {
+        let tree = scan_path(&root);
+        let rows = tree.category_items(Category::QuickClean);
+        assert_eq!(
+            rows.iter()
+                .map(|&id| &tree.node(id).path)
+                .collect::<Vec<_>>(),
+            folders.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(tree.node(tree.root).size, bytes);
+        assert_eq!(tree.quick_clean_total(), bytes);
+        assert_eq!(tree.category_size(Category::Home), bytes);
+        for id in rows {
+            assert_eq!(tree.node(id).size, bytes);
+            assert_eq!(tree.node(id).shared.bytes(), bytes);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_separate_shared_bytes_from_reclaimable_bytes_even_for_links_outside_the_scan() {
+    let tmp = TempDir::new("other-link");
+    let root = tmp.path().join("scan");
+    let modules = root.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    let file = modules.join("internal");
+    let kept = tmp.path().join("kept");
+    fs::write(&file, vec![1; 32768]).unwrap();
+    fs::write(&kept, vec![1; 65536]).unwrap();
+    fs::hard_link(&kept, modules.join("linked")).unwrap();
+    let output = |mode: &str| {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_scour"))
+            .arg(mode)
+            .arg(&root)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{:?}", run.stderr);
+        String::from_utf8(run.stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&output("--json")).unwrap();
+    assert_eq!(report["reclaimable_bytes"], allocated_bytes(&file));
+    assert_eq!(
+        report["quick_clean"][0]["shared_bytes"],
+        allocated_bytes(&kept)
+    );
+    assert_eq!(
+        report["quick_clean"][0]["size"],
+        allocated_bytes(&file) + allocated_bytes(&kept)
+    );
+    assert!(output("--plain").contains("shared"));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_data_stays_until_the_last_link_is_deleted() {
+    let tmp = TempDir::new("shared-delete");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let first = root.join("a/node_modules");
+    let last = root.join("b/node_modules");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&last).unwrap();
+    let file = first.join("lib");
+    fs::write(&file, vec![1; 32768]).unwrap();
+    fs::hard_link(&file, first.join("second")).unwrap();
+    fs::hard_link(&file, last.join("third")).unwrap();
+    let bytes = allocated_bytes(&file);
+    let mut tree = scan_path(&root);
+    let a = tree.find(&first).unwrap();
+    let b = tree.find(&last).unwrap();
+    let available = tree.disk.available_bytes;
+    let mut both = tree.clone();
+    let summary = delete_nodes(&mut both, &[a, b], DeleteMode::Permanent, true);
+    assert_eq!(summary.permanent_bytes, bytes);
+    assert_eq!(both.node(both.root).size, 0);
+    let summary = delete_nodes(&mut tree, &[a], DeleteMode::Permanent, true);
+    assert_eq!(summary.permanent_bytes, 0);
+    assert_eq!(tree.disk.available_bytes, available);
+    assert_eq!(tree.node(tree.root).size, bytes);
+    assert_eq!(tree.node(b).shared.bytes(), 0);
+    assert_eq!(tree.quick_clean_total(), bytes);
+    let summary = delete_nodes(&mut tree, &[b], DeleteMode::Permanent, true);
+    assert_eq!(summary.permanent_bytes, bytes);
+    assert_eq!(tree.node(tree.root).size, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_keeps_a_link_alive_when_the_other_link_is_deleted_from_an_expanded_folder() {
+    let tmp = TempDir::new("shared-trash");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let modules = root.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    let file = modules.join("one");
+    fs::write(&file, vec![1; 32768]).unwrap();
+    fs::hard_link(&file, modules.join("two")).unwrap();
+    let bytes = allocated_bytes(&file);
+    let mut tree = scan_path(&root);
+    let parent = tree.find(&modules).unwrap();
+    assert!(tree.node(parent).summarized);
+    assert_eq!(tree.quick_clean_total(), bytes);
+    expand_summarized_node(&mut tree, parent);
+    let [one, two] = ["one", "two"].map(|name| tree.find(&modules.join(name)).unwrap());
+    let trash = delete_nodes(&mut tree, &[one], DeleteMode::Trash, true);
+    assert_eq!(trash.trashed_bytes, bytes);
+    assert_eq!(tree.node(parent).shared.bytes(), bytes);
+    assert_eq!(tree.quick_clean_total(), 0);
+    let deleted = delete_nodes(&mut tree, &[two], DeleteMode::Permanent, true);
+    assert_eq!(deleted.permanent_bytes, 0);
+    assert_eq!(deleted.shared_bytes, bytes);
+    assert_eq!(tree.node(tree.root).size, 0);
+    assert_eq!(fs::read_dir(modules).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_hardlink_shows_shared_bytes_and_keeps_the_mtime_without_inflating_the_parent() {
     const FAR_FUTURE_SECS: u64 = 4_000_000_000;
     let tmp = TempDir::new("hardlink-later");
     let nested = tmp.path().join("holder/nested");
@@ -761,7 +890,9 @@ fn hardlink_listed_after_its_first_link_adds_a_file_but_no_bytes_and_keeps_the_m
     assert_eq!(tree.node(tree.root).size, allocated_bytes(&original));
     assert_eq!(named("holder").file_count, 2);
     assert_eq!(named("nested").file_count, 1);
-    assert_eq!(named("nested").size, 0);
+    assert_eq!(named("nested").size, allocated_bytes(&original));
+    assert_eq!(named("nested").shared.bytes(), allocated_bytes(&original));
+    assert_eq!(named("holder").shared.bytes(), 0);
     assert_eq!(named("nested").mtime_secs, FAR_FUTURE_SECS as i64);
 }
 
@@ -949,19 +1080,6 @@ mod generated_trees {
         }
     }
 
-    fn give_each_file_its_own_data(dir: &Path) {
-        for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
-            let (path, meta) = (entry.path(), entry.metadata().unwrap());
-            if meta.is_dir() {
-                give_each_file_its_own_data(&path);
-            } else if meta.is_file() && meta.nlink() > 1 {
-                let data = fs::read(&path).unwrap();
-                fs::remove_file(&path).unwrap();
-                fs::write(&path, data).unwrap();
-            }
-        }
-    }
-
     fn picture(tree: &DirTree) -> String {
         let path_of = |id: &NodeId| tree.node(*id).path.clone();
         let live = |id: &&NodeId| !tree.node(**id).deleted;
@@ -973,11 +1091,12 @@ mod generated_trees {
                 let mut children: Vec<PathBuf> = node.children.iter().filter(live).map(path_of).collect();
                 children.sort();
                 format!(
-                    "{:?} {:?} in {:?}: {} bytes, {} files, dir {}, symlink {}, mtime {}, {:?} {:?} {:?}, summarized {}, partial {}, holds {:?}",
+                    "{:?} {:?} in {:?}: {} bytes, {} shared, {} files, dir {}, symlink {}, mtime {}, {:?} {:?} {:?}, summarized {}, partial {}, holds {:?}",
                     node.path,
                     node.name,
                     node.parent.as_ref().map(path_of),
                     node.size,
+                    node.shared.bytes(),
                     node.file_count,
                     node.is_dir,
                     node.is_symlink,
@@ -1022,7 +1141,6 @@ mod generated_trees {
             let root = fs::canonicalize(tmp.path()).unwrap().join("scanned");
             fs::create_dir(&root).unwrap();
             grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
-            give_each_file_its_own_data(&root);
             fs::create_dir_all(root.join("app/node_modules/pkg")).unwrap();
             fs::write(root.join("app/node_modules/pkg/index.js"), vec![b'j'; 5_000]).unwrap();
             let opts = ScanOptions {
@@ -1074,7 +1192,6 @@ mod generated_trees {
             let root = fs::canonicalize(tmp.path()).unwrap().join("scanned");
             fs::create_dir(&root).unwrap();
             grow(&root, &mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), 0, &mut Vec::new());
-            give_each_file_its_own_data(&root);
             fs::create_dir_all(root.join("app/node_modules")).unwrap();
             fs::write(root.join("app/node_modules/dep.js"), vec![b'j'; 5_000]).unwrap();
             let opts = ScanOptions {
@@ -1740,6 +1857,7 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
         let p = PathBuf::from(path);
         let c = classify_path(&p, true, false, now, now, &xdg);
         Node {
+            shared: Default::default(),
             id: NodeId(id),
             parent: parent.map(NodeId),
             name: name.to_string(),
@@ -1760,6 +1878,7 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     };
 
     let mut tree = DirTree {
+        totals: Default::default(),
         preferences: Preferences::default(),
         root: NodeId(0),
         scan_path: PathBuf::from("/var/git"),
@@ -1797,7 +1916,7 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     assert_eq!(tree.node(NodeId(3)).verdict, Verdict::Protected);
     assert_eq!(tree.node(NodeId(4)).verdict, Verdict::Protected);
     assert_eq!(tree.node(NodeId(5)).verdict, Verdict::Junk);
-    assert_eq!(tree.quick_clean, vec![NodeId(2), NodeId(5)]);
+    assert_eq!(tree.quick_clean, vec![NodeId(5), NodeId(2)]);
     assert_eq!(tree.category_items(Category::Dev), &[NodeId(5)]);
     assert!(tree.category_items(Category::System).is_empty());
     assert_eq!(tree.category_items(Category::Home), &[NodeId(1), NodeId(3)]);

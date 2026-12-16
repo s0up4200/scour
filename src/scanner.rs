@@ -4,6 +4,7 @@ use crate::classify::{
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
+use crate::links::{LinkBatch, SharedLinks};
 use crate::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, SystemHint, Verdict};
 use crate::preferences::Preferences;
 #[cfg(unix)]
@@ -69,11 +70,49 @@ pub(crate) fn path_display_name(path: &Path) -> String {
 #[derive(Default)]
 pub(crate) struct SumAcc {
     bytes: AtomicU64,
+    links: OnceLock<Vec<Mutex<LinkBatch>>>,
     files: AtomicU64,
     newest_mtime: AtomicI64,
 }
 
 impl SumAcc {
+    pub(crate) fn add_links(&self, links: LinkBatch) {
+        if links.entries.is_empty() {
+            return;
+        }
+        let shards = self
+            .links
+            .get_or_init(|| (0..io_threads()).map(|_| Mutex::default()).collect());
+        let index = rayon::current_thread_index().unwrap_or(0) % shards.len();
+        shards[index]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(links);
+    }
+
+    pub(crate) fn collect_links(self: Arc<Self>) -> LinkBatch {
+        if self.links.get().is_none() {
+            return LinkBatch::default();
+        }
+        let batches = match Arc::try_unwrap(self) {
+            Ok(acc) => acc
+                .links
+                .into_inner()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|shard| shard.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect(),
+            Err(acc) => acc
+                .links
+                .get()
+                .unwrap()
+                .iter()
+                .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .collect(),
+        };
+        LinkBatch::join(batches)
+    }
+
     pub(crate) fn add(&self, bytes: u64, files: u64, newest_mtime: i64) {
         if bytes > 0 {
             self.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -110,6 +149,7 @@ pub(crate) struct RawNode {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
+    pub(crate) links: LinkBatch,
     pub(crate) file_count: u64,
     pub(crate) mtime_secs: i64,
     pub(crate) is_dir: bool,
@@ -133,6 +173,7 @@ impl RawNode {
             name,
             path,
             size: 0,
+            links: LinkBatch::default(),
             file_count: 0,
             mtime_secs: 0,
             is_dir,
@@ -294,6 +335,7 @@ impl Scanned<'_> {
         let default_prefs = Preferences::default();
         let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg, &default_prefs);
         DirTree {
+            totals: Default::default(),
             preferences: default_prefs,
             root: self.root,
             scan_path: path.clone(),
@@ -587,6 +629,7 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
         }
     };
 
+    let mut direct = Vec::with_capacity(raw.len());
     let mut nodes: Vec<Node> = raw
         .into_iter()
         .enumerate()
@@ -599,7 +642,13 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
                 ),
                 None => (r.size, r.file_count, r.mtime_secs),
             };
+            let links = match r.subtree {
+                Some(acc) => acc.collect_links(),
+                None => r.links,
+            };
+            direct.push(links);
             Node {
+                shared: SharedLinks::default(),
                 id: NodeId(first_id + index),
                 parent: resolve_parent(r.parent),
                 name: r.name,
@@ -621,23 +670,34 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
         .collect();
 
     for index in (0..nodes.len()).rev() {
+        let links = direct.pop().unwrap();
+        let node = &nodes[index];
+        let mut size = if node.is_dir || links.entries.is_empty() {
+            node.size
+        } else {
+            0
+        };
+        let children = node
+            .children
+            .iter()
+            .map(|&id| &nodes[id.0 - first_id])
+            .filter(|child| child.is_dir)
+            .map(|child| child.shared.clone());
+        nodes[index].shared = SharedLinks::combine(links, children, &mut size);
+        nodes[index].size = size;
         let Some(parent) = nodes[index].parent.filter(|p| p.0 >= first_id) else {
             continue;
         };
-        let child = &nodes[index];
-        let (id, is_dir, size, file_count, mtime_secs) = (
-            child.id,
-            child.is_dir,
-            child.size,
-            child.file_count,
-            child.mtime_secs,
-        );
-        let parent = &mut nodes[parent.0 - first_id];
-        parent.children.push(id);
-        if is_dir {
-            parent.size = parent.size.saturating_add(size);
-            parent.file_count = parent.file_count.saturating_add(file_count);
-            parent.mtime_secs = parent.mtime_secs.max(mtime_secs);
+        let (ancestors, rest) = nodes.split_at_mut(index);
+        let child = &rest[0];
+        let parent = &mut ancestors[parent.0 - first_id];
+        parent.children.push(child.id);
+        if child.is_dir {
+            parent.size = parent
+                .size
+                .saturating_add(child.size.saturating_sub(child.shared.bytes()));
+            parent.file_count = parent.file_count.saturating_add(child.file_count);
+            parent.mtime_secs = parent.mtime_secs.max(child.mtime_secs);
         }
     }
 
@@ -795,7 +855,12 @@ pub(crate) fn collect_quick_clean(
     let containers = QuickCleanContainers::new(xdg);
     let mut out = Vec::new();
     collect_quick_clean_rec(nodes, root_id, xdg, prefs, &containers, 0, &mut out);
-    out.sort_unstable_by(|a, b| nodes[b.0].size.cmp(&nodes[a.0].size));
+    out.sort_unstable_by(|a, b| {
+        nodes[b.0]
+            .size
+            .cmp(&nodes[a.0].size)
+            .then_with(|| nodes[a.0].path.cmp(&nodes[b.0].path))
+    });
     out
 }
 
@@ -1393,6 +1458,7 @@ mod tests {
             let p = PathBuf::from(path);
             let c = classify_path(&p, true, false, now, now, &xdg);
             Node {
+                shared: Default::default(),
                 id: NodeId(id),
                 parent: parent.map(NodeId),
                 name: name.to_string(),
@@ -1413,6 +1479,7 @@ mod tests {
         };
 
         let mut tree = DirTree {
+            totals: Default::default(),
             preferences: Preferences::default(),
             root: NodeId(0),
             scan_path: PathBuf::from("/var/git"),

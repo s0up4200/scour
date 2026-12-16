@@ -3,6 +3,7 @@ use crate::classify::{
     is_tcc_skip_dir, system_hint_targets, system_reason,
 };
 use crate::disk::XdgDirs;
+use crate::links::{Link, LinkBatch};
 use crate::model::{ScanProgress, SystemHint};
 use crate::scanner::{
     MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, expand_pool, io_pool, path_display_name,
@@ -53,7 +54,14 @@ impl Hasher for FxHasher {
     }
 }
 
-type LinkMap = HashMap<(u64, u64), i64, BuildHasherDefault<FxHasher>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinkStat {
+    mtime: i64,
+    size: u64,
+    nlink: u64,
+}
+
+type LinkMap = HashMap<(u64, u64), LinkStat, BuildHasherDefault<FxHasher>>;
 
 struct HardlinkSet {
     shards: Vec<Mutex<LinkMap>>,
@@ -84,7 +92,7 @@ impl HardlinkSet {
         }
     }
 
-    fn insert(&self, dev: u64, ino: u64, mtime: i64) -> bool {
+    fn insert(&self, dev: u64, ino: u64, stat: LinkStat) -> bool {
         let slot = Self::slot(ino);
         let fresh = match self.shards[slot.shard]
             .lock()
@@ -92,7 +100,7 @@ impl HardlinkSet {
             .entry((dev, ino))
         {
             Entry::Vacant(vacant) => {
-                vacant.insert(mtime);
+                vacant.insert(stat);
                 true
             }
             Entry::Occupied(_) => false,
@@ -108,7 +116,7 @@ impl HardlinkSet {
         fresh
     }
 
-    fn counted_mtime(&self, dev: u64, ino: u64) -> Option<i64> {
+    fn lookup(&self, dev: u64, ino: u64) -> Option<LinkStat> {
         let words = self.filter.as_ref()?.get()?;
         let slot = Self::slot(ino);
         if words[slot.word].load(Ordering::Relaxed) & slot.mask != slot.mask {
@@ -199,6 +207,12 @@ struct EntryStat {
     nlink: u64,
     is_dir: bool,
     is_symlink: bool,
+}
+
+impl EntryStat {
+    fn is_hardlink(&self) -> bool {
+        !self.is_symlink && self.nlink > 1 && self.ino != 0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -477,28 +491,11 @@ impl<'a> Volume<'a> {
         }
     }
 
-    fn counts(&self, st: &EntryStat) -> bool {
-        if self.dev != 0 && st.dev != self.dev {
-            return false;
-        }
-        if st.nlink <= 1 || st.ino == 0 {
-            return true;
-        }
-        if !self.hardlinks.insert(st.dev, st.ino, st.mtime) {
-            return false;
-        }
-        if let Some(shared) = &self.progress.shared_bytes {
-            shared.fetch_add(st.size, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
-    fn counted_link_mtime(&self, kind: Kind, ino: u64) -> Option<i64> {
+    fn counted_link(&self, kind: Kind, ino: u64) -> Option<LinkStat> {
         if kind != Kind::File {
             return None;
         }
-        self.hardlinks.counted_mtime(self.dev, ino)
+        self.hardlinks.lookup(self.dev, ino)
     }
 
     fn open_child(&self, parent: &Parent, sub: Sub) -> Result<OpenDir, OpenFail> {
@@ -552,7 +549,7 @@ impl<'a> Volume<'a> {
         } = listing;
         let tally = tallier.tally;
         self.record(1, tally.files, tally.bytes, tally.skipped);
-        total.add(tally.bytes, tally.files, tally.newest_mtime);
+        tally.sum_into(&total);
 
         if subs.is_empty() && spilled.is_empty() {
             return;
@@ -658,16 +655,23 @@ struct Tally {
     files: u64,
     skipped: u64,
     newest_mtime: i64,
+    links: LinkBatch,
     kept: Vec<RawNode>,
     largest: Option<RawNode>,
 }
 
 impl Tally {
+    fn sum_into(self, total: &SumAcc) {
+        total.add(self.bytes, self.files, self.newest_mtime);
+        total.add_links(self.links);
+    }
+
     fn absorb(&mut self, other: Tally) {
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.files += other.files;
         self.skipped += other.skipped;
         self.newest_mtime = self.newest_mtime.max(other.newest_mtime);
+        self.links.extend(other.links);
         self.kept.extend(other.kept);
         if let Some(theirs) = other.largest
             && self
@@ -685,6 +689,7 @@ impl Tally {
         let kept_files = kept.iter().filter(|kept| !kept.is_dir).count() as u64;
         node.partial_files = !keep_all && self.files > kept_files;
         node.size = self.bytes;
+        node.links = self.links;
         node.file_count = self.files;
         node.mtime_secs = self.newest_mtime;
         sink.push_with_files(node, kept);
@@ -713,8 +718,8 @@ impl Tallier<'_> {
         if self.is_known(name) {
             return false;
         }
-        if let Some(mtime) = self.volume.counted_link_mtime(kind, ino) {
-            self.file(name, 0, mtime, false);
+        if let Some(stat) = self.volume.counted_link(kind, ino) {
+            self.hardlink(name, self.volume.dev, ino, stat, false);
             return false;
         }
         let Ok(st) = stat_at(dir, cname) else {
@@ -733,30 +738,63 @@ impl Tallier<'_> {
             self.tally.files += 1;
             return;
         }
-        let size = if st.is_symlink || self.volume.counts(st) {
-            st.size
-        } else {
-            0
-        };
-        self.file(name, size, st.mtime, st.is_symlink);
+        let local = self.volume.dev == 0 || self.volume.dev == st.dev;
+        if local && st.is_hardlink() {
+            let stat = LinkStat {
+                mtime: st.mtime,
+                size: st.size,
+                nlink: st.nlink,
+            };
+            let first = self.volume.hardlinks.insert(st.dev, st.ino, stat);
+            return self.hardlink(name, st.dev, st.ino, stat, first);
+        }
+        let size = if local || st.is_symlink { st.size } else { 0 };
+        self.file(name, size, st.mtime, st.is_symlink, None);
     }
 
-    fn file(&mut self, name: &[u8], size: u64, mtime: i64, is_symlink: bool) {
+    fn hardlink(&mut self, name: &[u8], dev: u64, ino: u64, stat: LinkStat, first: bool) {
+        if let Some(shared) = &self.volume.progress.shared_bytes {
+            if first {
+                shared.fetch_add(stat.size, Ordering::Relaxed);
+            }
+            return self.file(name, 0, stat.mtime, false, None);
+        }
+        if stat.size == 0 {
+            return self.file(name, 0, stat.mtime, false, None);
+        }
+        if first {
+            self.volume.record(0, 0, stat.size, 0);
+        }
+        self.tally.links.repeated |= !first;
+        let link = Link::new(dev, ino, stat.size, stat.nlink);
+        self.file(name, stat.size, stat.mtime, false, Some(&link));
+    }
+
+    fn file(&mut self, name: &[u8], size: u64, mtime: i64, is_symlink: bool, link: Option<&Link>) {
         let tally = &mut self.tally;
-        tally.bytes = tally.bytes.saturating_add(size);
+        if let Some(link) = link {
+            tally.links.entries.push(*link);
+        } else {
+            tally.bytes = tally.bytes.saturating_add(size);
+        }
         tally.files += 1;
         tally.newest_mtime = tally.newest_mtime.max(mtime);
         let Some(keep) = &self.keep else {
             return;
         };
+        let file = || {
+            let mut node = keep.file_node(name, size, mtime, is_symlink);
+            if let Some(link) = link {
+                node.links.entries.push(*link);
+            }
+            node
+        };
         if keep.all || std::str::from_utf8(name).is_ok_and(is_installer_name) {
-            tally
-                .kept
-                .push(keep.file_node(name, size, mtime, is_symlink));
+            tally.kept.push(file());
         } else if size >= CULPRIT_FILE_KEEP_MIN_BYTES
             && tally.largest.as_ref().is_none_or(|prev| size > prev.size)
         {
-            tally.largest = Some(keep.file_node(name, size, mtime, is_symlink));
+            tally.largest = Some(file());
         }
     }
 }
@@ -847,7 +885,7 @@ impl<'a> Fanout<'a> {
         let tally = tallier.tally;
         volume.record(0, tally.files, tally.bytes, tally.skipped);
         match &self.into {
-            FanoutInto::Total(total) => total.add(tally.bytes, tally.files, tally.newest_mtime),
+            FanoutInto::Total(total) => tally.sum_into(total),
             FanoutInto::Node { sink, parts, .. } => {
                 let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
                 parts.tallies.push((chunk + 1, tally));
@@ -1227,6 +1265,11 @@ fn root_as_file(mut root: RawNode, scan_path: &Path, progress: &ScanProgress) ->
             root.is_dir = false;
             root.is_symlink = st.is_symlink;
             root.size = st.size;
+            if st.is_hardlink() && st.size > 0 {
+                root.links
+                    .entries
+                    .push(Link::new(st.dev, st.ino, st.size, st.nlink));
+            }
             root.file_count = 1;
             root.mtime_secs = st.mtime;
         }
@@ -1292,14 +1335,18 @@ pub(crate) fn scan(
     io_pool().broadcast(|_| flush_local_progress(progress));
 
     let mut hints: Vec<SystemHint> = hint_targets
-        .iter()
-        .filter(|target| target.total.bytes() > 0)
-        .map(|target| SystemHint {
-            path: PathBuf::from(target.raw),
-            size: target.total.bytes(),
-            reason: system_reason(target.raw)
-                .unwrap_or("system data")
-                .to_string(),
+        .into_iter()
+        .filter_map(|target| {
+            let mut size = target.total.bytes();
+            let links = target.total.collect_links();
+            crate::links::SharedLinks::combine(links, std::iter::empty(), &mut size);
+            (size > 0).then(|| SystemHint {
+                path: PathBuf::from(target.raw),
+                size,
+                reason: system_reason(target.raw)
+                    .unwrap_or("system data")
+                    .to_string(),
+            })
         })
         .collect();
     hints.sort_unstable_by(|a, b| b.size.cmp(&a.size));
@@ -1427,6 +1474,14 @@ mod tests {
         assert_eq!(volume(false).dir_name_bytes(12), None);
     }
 
+    fn link_stat(mtime: i64) -> LinkStat {
+        LinkStat {
+            mtime,
+            size: 8192,
+            nlink: 3,
+        }
+    }
+
     #[test]
     fn only_regular_file_entries_are_answered_from_recorded_hardlinks() {
         let progress = ScanProgress::new();
@@ -1437,26 +1492,40 @@ mod tests {
             progress: &progress,
             reports_progress: false,
         };
-        assert!(volume.hardlinks.insert(7, 42, 1_000));
-        assert_eq!(volume.counted_link_mtime(Kind::File, 42), Some(1_000));
-        assert_eq!(volume.counted_link_mtime(Kind::Other, 42), None);
-        assert_eq!(volume.counted_link_mtime(Kind::Symlink, 42), None);
-        assert_eq!(volume.counted_link_mtime(Kind::File, 43), None);
+        assert!(volume.hardlinks.insert(7, 42, link_stat(1_000)));
+        assert_eq!(volume.counted_link(Kind::File, 42), Some(link_stat(1_000)));
+        assert_eq!(volume.counted_link(Kind::Other, 42), None);
+        assert_eq!(volume.counted_link(Kind::Symlink, 42), None);
+        assert_eq!(volume.counted_link(Kind::File, 43), None);
+
+        let empty = TestDir::new("cached-link");
+        let dir = open_dir_path(empty.path(), false).unwrap();
+        let mut tallier = Tallier {
+            volume: &volume,
+            keep: None,
+            tally: Tally::default(),
+        };
+        assert!(!tallier.is_dir_after_all(&dir, c"missing", Kind::File, 42));
+        assert_eq!(tallier.tally.skipped, 0);
+        assert_eq!(tallier.tally.files, 1);
+        assert_eq!(tallier.tally.links.entries.len(), 1);
+        assert!(!tallier.is_dir_after_all(&dir, c"missing", Kind::File, 43));
+        assert_eq!(tallier.tally.skipped, 1);
     }
 
     #[test]
     fn hardlink_set_answers_only_when_built_for_lookups() {
         let set = HardlinkSet::new(true);
-        assert_eq!(set.counted_mtime(1, 42), None);
-        assert!(set.insert(1, 42, 1_000));
-        assert!(!set.insert(1, 42, 2_000));
-        assert_eq!(set.counted_mtime(1, 42), Some(1_000));
-        assert_eq!(set.counted_mtime(2, 42), None);
+        assert_eq!(set.lookup(1, 42), None);
+        assert!(set.insert(1, 42, link_stat(1_000)));
+        assert!(!set.insert(1, 42, link_stat(2_000)));
+        assert_eq!(set.lookup(1, 42), Some(link_stat(1_000)));
+        assert_eq!(set.lookup(2, 42), None);
 
         let silent = HardlinkSet::new(false);
-        assert!(silent.insert(1, 42, 1_000));
-        assert!(!silent.insert(1, 42, 2_000));
-        assert_eq!(silent.counted_mtime(1, 42), None);
+        assert!(silent.insert(1, 42, link_stat(1_000)));
+        assert!(!silent.insert(1, 42, link_stat(2_000)));
+        assert_eq!(silent.lookup(1, 42), None);
     }
 
     #[test]
@@ -1472,16 +1541,16 @@ mod tests {
         let mut recorded = HashMap::new();
         for round in 0..200_000i64 {
             let ino = next() >> 20;
-            let fresh = set.insert(7, ino, round);
+            let fresh = set.insert(7, ino, link_stat(round));
             assert_eq!(fresh, !recorded.contains_key(&ino));
-            recorded.entry(ino).or_insert(round);
+            recorded.entry(ino).or_insert(link_stat(round));
         }
         for (&ino, &mtime) in &recorded {
-            assert_eq!(set.counted_mtime(7, ino), Some(mtime));
+            assert_eq!(set.lookup(7, ino), Some(mtime));
         }
         for _ in 0..200_000 {
             let ino = next() >> 20;
-            assert_eq!(set.counted_mtime(7, ino), recorded.get(&ino).copied());
+            assert_eq!(set.lookup(7, ino), recorded.get(&ino).copied());
         }
     }
 }

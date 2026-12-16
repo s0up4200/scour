@@ -37,6 +37,7 @@ struct JsonCategory {
 struct JsonItem {
     path: PathBuf,
     size: u64,
+    shared_bytes: u64,
     verdict: Verdict,
     reason: String,
     age: String,
@@ -73,6 +74,7 @@ pub fn render_json(tree: &DirTree, opts: PlainOptions) -> Result<String, serde_j
             JsonItem {
                 path: n.path.clone(),
                 size: n.size,
+                shared_bytes: n.shared.bytes(),
                 verdict: n.verdict,
                 reason: n.reason.clone(),
                 age: format::short_age(n.mtime_secs, tree.now_secs),
@@ -200,6 +202,10 @@ fn render_plain(tree: &DirTree, opts: PlainOptions) -> String {
             let n = tree.node(id);
             let rel = shorten_home(&n.path, &tree.home_path);
             let display = if n.is_dir { format!("{rel}/") } else { rel };
+            let display = match n.shared.bytes() {
+                0 => display,
+                shared => format!("{display} ({} shared)", format::bytes(shared)),
+            };
             let tag = n.verdict.tag();
             let tag_color = match n.verdict {
                 Verdict::Llm => &c.magenta,

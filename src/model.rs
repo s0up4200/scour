@@ -1,4 +1,6 @@
+use crate::links::{Selection, SharedLinks};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -114,6 +116,7 @@ pub struct Node {
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
+    pub shared: SharedLinks,
     pub file_count: u64,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -161,6 +164,7 @@ pub struct SystemHint {
 
 #[derive(Debug, Clone)]
 pub struct DirTree {
+    pub totals: std::sync::OnceLock<[u64; Category::ALL.len()]>,
     pub preferences: crate::preferences::Preferences,
     pub root: NodeId,
     pub scan_path: PathBuf,
@@ -308,27 +312,66 @@ impl DirTree {
     }
 
     pub fn category_size(&self, cat: Category) -> u64 {
+        let totals = self.totals.get_or_init(|| {
+            let mut totals = [0u64; Category::ALL.len()];
+            let multiple = self
+                .category_roots
+                .iter()
+                .flat_map(|(_, ids)| ids)
+                .filter(|&&id| self.node(id).shared.bytes() > 0)
+                .nth(1)
+                .is_some();
+            let mut counted = HashSet::new();
+            for &(category, ref ids) in &self.category_roots {
+                if category == Category::System {
+                    continue;
+                }
+                for &id in ids {
+                    let node = self.node(id);
+                    if !node.deleted {
+                        let duplicate = if multiple {
+                            node.shared.duplicate_bytes(&mut counted)
+                        } else {
+                            0
+                        };
+                        totals[category as usize] += node.size.saturating_sub(duplicate);
+                    }
+                }
+            }
+            totals[Category::QuickClean as usize] = self
+                .selection(self.category_items(Category::QuickClean))
+                .reclaimable();
+            totals
+        });
         if cat == Category::System {
             let hints_sum: u64 = self.system_hints.iter().map(|h| h.size).sum();
-            let home_measured: u64 = Category::DISJOINT
-                .iter()
-                .filter(|&&c| c != Category::System)
-                .map(|&c| self.category_size(c))
-                .sum();
-            let remainder = self.disk.used_bytes.saturating_sub(home_measured);
-            return remainder.max(hints_sum);
+            let home_measured = Category::DISJOINT.iter().map(|&c| totals[c as usize]).sum();
+            return self
+                .disk
+                .used_bytes
+                .saturating_sub(home_measured)
+                .max(hints_sum);
         }
-        self.category_items(cat)
-            .into_iter()
-            .map(|id| self.nodes[id.0].size)
-            .sum()
+        totals[cat as usize]
+    }
+
+    pub(crate) fn selection(&self, ids: impl IntoIterator<Item = NodeId>) -> Selection {
+        let mut exclusive = 0u64;
+        let shared = ids.into_iter().map(|id| {
+            let node = self.node(id);
+            exclusive = exclusive.saturating_add(node.size.saturating_sub(node.shared.bytes()));
+            node.shared.clone()
+        });
+        let mut size = 0;
+        let shared = SharedLinks::combine(Default::default(), shared, &mut size);
+        Selection {
+            size: size.saturating_add(exclusive),
+            shared: shared.bytes(),
+        }
     }
 
     pub fn quick_clean_total(&self) -> u64 {
-        self.category_items(Category::QuickClean)
-            .into_iter()
-            .map(|id| self.nodes[id.0].size)
-            .sum()
+        self.category_size(Category::QuickClean)
     }
 
     pub fn find_culprit(&self, id: NodeId, is_whole: impl Fn(&std::path::Path) -> bool) -> Option<Culprit> {
@@ -389,37 +432,56 @@ impl DirTree {
     }
 
     pub fn mark_node_deleted(&mut self, id: NodeId) -> u64 {
-        self.remove_node(id, |tree, folder, reorder| {
-            if reorder {
-                tree.order_by_size(folder);
-            } else {
-                tree.nodes[folder.0].children.retain(|&child| child != id);
-            }
-        })
-    }
-
-    pub(crate) fn remove_node(
-        &mut self,
-        id: NodeId,
-        mut refresh: impl FnMut(&mut Self, NodeId, bool),
-    ) -> u64 {
-        if self.nodes[id.0].deleted {
+        if self.node(id).deleted {
             return 0;
         }
-        let freed_size = self.nodes[id.0].size;
-        let freed_files = self.nodes[id.0].file_count;
-        self.mark_subtree_deleted(id);
+        let freed = self
+            .node(id)
+            .size
+            .saturating_sub(self.node(id).shared.bytes());
+        self.remove_nodes([(id, true)]);
+        freed
+    }
 
-        let parent = self.nodes[id.0].parent;
-        let mut folder = parent;
-        while let Some(shrunk) = folder {
-            let node = &mut self.nodes[shrunk.0];
-            node.size = node.size.saturating_sub(freed_size);
-            node.file_count = node.file_count.saturating_sub(freed_files);
-            folder = node.parent;
-            refresh(self, shrunk, Some(shrunk) != parent);
+    pub(crate) fn remove_nodes(&mut self, items: impl IntoIterator<Item = (NodeId, bool)>) {
+        self.totals.take();
+        let mut changed = HashMap::new();
+        let mut unlinked = HashMap::new();
+        for (id, permanent) in items {
+            if self.node(id).deleted {
+                continue;
+            }
+            self.mark_subtree_deleted(id);
+            let removed = self.node(id);
+            if permanent {
+                removed.shared.count_removed(&mut unlinked);
+            }
+            let exclusive = removed.size.saturating_sub(removed.shared.bytes());
+            let files = removed.file_count;
+            let parent = removed.parent;
+            let mut folder = parent;
+            while let Some(shrunk) = folder {
+                let (reorder, shared) = changed.entry(shrunk).or_insert((false, Vec::new()));
+                *reorder |= Some(shrunk) != parent;
+                shared.extend_from_slice(self.node(id).shared.entries());
+                let node = self.node_mut(shrunk);
+                node.size = node.size.saturating_sub(exclusive);
+                node.file_count = node.file_count.saturating_sub(files);
+                folder = node.parent;
+            }
         }
-        freed_size
+        for (&id, (_, removed)) in &changed {
+            let node = self.node_mut(id);
+            node.shared.remove(removed, &mut node.size);
+        }
+        if !unlinked.is_empty() {
+            for node in self.nodes.iter_mut().filter(|n| !n.deleted) {
+                node.shared.unlink(&unlinked);
+            }
+        }
+        for (folder, (reorder, _)) in changed {
+            self.refresh_children(folder, reorder);
+        }
     }
 
     pub(crate) fn refresh_children(&mut self, folder: NodeId, reorder: bool) {

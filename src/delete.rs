@@ -3,7 +3,7 @@ use crate::disk::{XdgDirs, query_disk_stats};
 use crate::model::{DirTree, DiskStats, NodeId};
 use crate::preferences::Preferences;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +50,7 @@ pub struct DeleteSummary {
     pub trashed_count: usize,
     pub permanent_count: usize,
     pub permanent_bytes: u64,
+    pub shared_bytes: u64,
     pub trashed_bytes: u64,
     pub free_space_change: Option<i128>,
     pub protected_skipped: usize,
@@ -470,32 +471,27 @@ pub fn apply_delete_outcome(tree: &mut DirTree, outcome: DeleteBatchOutcome) -> 
         ..Default::default()
     };
 
-    let multiple = outcome.succeeded.len() > 1;
-    let mut changed = HashMap::new();
-    for (id, action) in outcome.succeeded {
-        let bytes = if multiple {
-            tree.remove_node(id, |_, folder, reorder| {
-                *changed.entry(folder).or_insert(false) |= reorder;
-            })
-        } else {
-            tree.mark_node_deleted(id)
-        };
-        summary.deleted_count += 1;
-        match action {
-            EffectiveAction::Permanent => {
-                summary.permanent_count += 1;
-                summary.permanent_bytes = summary.permanent_bytes.saturating_add(bytes);
-            }
-            EffectiveAction::Trash => {
-                summary.trashed_count += 1;
-                summary.trashed_bytes = summary.trashed_bytes.saturating_add(bytes);
-            }
-        }
-    }
-
-    for (folder, reorder) in changed {
-        tree.refresh_children(folder, reorder);
-    }
+    let by_action = |action| {
+        outcome
+            .succeeded
+            .iter()
+            .filter_map(move |&(id, a)| (a == action).then_some(id))
+    };
+    let permanent = by_action(EffectiveAction::Permanent);
+    let trash = by_action(EffectiveAction::Trash);
+    summary.deleted_count = outcome.succeeded.len();
+    summary.permanent_count = permanent.clone().count();
+    summary.trashed_count = summary.deleted_count - summary.permanent_count;
+    let deleted = tree.selection(permanent);
+    summary.permanent_bytes = deleted.reclaimable();
+    summary.shared_bytes = deleted.shared;
+    summary.trashed_bytes = tree.selection(trash).size;
+    tree.remove_nodes(
+        outcome
+            .succeeded
+            .into_iter()
+            .map(|(id, action)| (id, action == EffectiveAction::Permanent)),
+    );
 
     if let Some(disk) = outcome.updated_disk.filter(|d| d.total_bytes > 0) {
         if let Some(before) = outcome.previous_disk.filter(|d| d.total_bytes == disk.total_bytes) {
