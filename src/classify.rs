@@ -349,6 +349,14 @@ impl Seg {
             Name(test) => test(name),
         }
     }
+
+    fn may_lead(self, first: Option<&[u8]>) -> bool {
+        match self {
+            Deep => true,
+            At(lit) => first == lit.split('/').next().map(str::as_bytes),
+            seg => first.is_some_and(|name| seg.accepts(name)),
+        }
+    }
 }
 
 fn next_name<'a>(comps: &mut Components<'a>) -> Option<&'a [u8]> {
@@ -389,6 +397,32 @@ fn seg_match(pattern: &[Seg], mut comps: Components<'_>, scope: Scope) -> bool {
     scope == Scope::Subtree || comps.next().is_none()
 }
 
+fn is_plain(bytes: &[u8]) -> bool {
+    cfg!(unix)
+        && match bytes {
+            [b'/'] => true,
+            [b'/', rest @ ..] => rest
+                .split(|&byte| byte == b'/')
+                .all(|name| !name.is_empty() && name != b"."),
+            _ => false,
+        }
+}
+
+fn strip<'p>(path: &'p Path, path_is_plain: bool, anchor: &Path) -> Option<&'p Path> {
+    let (bytes, prefix) = (
+        path.as_os_str().as_encoded_bytes(),
+        anchor.as_os_str().as_encoded_bytes(),
+    );
+    let at_boundary = bytes.starts_with(prefix)
+        && (bytes.len() == prefix.len() || prefix == b"/" || bytes[prefix.len()] == b'/');
+    if path_is_plain && !at_boundary && is_plain(prefix) {
+        return None;
+    }
+    path.strip_prefix(anchor).ok()
+}
+
+const ANCHORS: [Anchor; 6] = [HOME, CONFIG, DATA, CACHE, TRASH_FILES, MAC_TRASH];
+
 struct Rels<'p> {
     home: Option<&'p Path>,
     config: Option<&'p Path>,
@@ -396,21 +430,28 @@ struct Rels<'p> {
     cache: Option<&'p Path>,
     trash_files: Option<&'p Path>,
     mac_trash: Option<&'p Path>,
+    firsts: [Option<&'p [u8]>; ANCHORS.len()],
 }
 
 impl<'p> Rels<'p> {
     fn of(path: &'p Path, xdg: &XdgDirs) -> Self {
-        Self {
-            home: path.strip_prefix(&xdg.home).ok(),
-            config: path.strip_prefix(&xdg.config).ok(),
-            data: path.strip_prefix(&xdg.data).ok(),
-            cache: path
-                .strip_prefix(&xdg.cache)
-                .or_else(|_| path.strip_prefix(&xdg.library_caches))
-                .ok(),
-            trash_files: path.strip_prefix(&xdg.trash_files).ok(),
-            mac_trash: path.strip_prefix(&xdg.mac_trash).ok(),
+        let plain = is_plain(path.as_os_str().as_encoded_bytes());
+        let mut rels = Self {
+            home: strip(path, plain, &xdg.home),
+            config: strip(path, plain, &xdg.config),
+            data: strip(path, plain, &xdg.data),
+            cache: strip(path, plain, &xdg.cache)
+                .or_else(|| strip(path, plain, &xdg.library_caches)),
+            trash_files: strip(path, plain, &xdg.trash_files),
+            mac_trash: strip(path, plain, &xdg.mac_trash),
+            firsts: [None; ANCHORS.len()],
+        };
+        for anchor in ANCHORS {
+            rels.firsts[anchor as usize] = rels
+                .at(anchor)
+                .and_then(|rel| next_name(&mut rel.components()));
         }
+        rels
     }
 
     fn at(&self, anchor: Anchor) -> Option<&'p Path> {
@@ -425,8 +466,13 @@ impl<'p> Rels<'p> {
     }
 
     fn hits(&self, anchor: Anchor, pattern: &[Seg], scope: Scope) -> bool {
-        self.at(anchor)
-            .is_some_and(|rel| seg_match(pattern, rel.components(), scope))
+        let Some(rel) = self.at(anchor) else {
+            return false;
+        };
+        pattern
+            .first()
+            .is_none_or(|seg| seg.may_lead(self.firsts[anchor as usize]))
+            && seg_match(pattern, rel.components(), scope)
     }
 
     fn in_trash(&self) -> bool {
@@ -503,15 +549,15 @@ impl SystemPath {
         }
     }
 
-    fn matches(&self, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix("/") else {
-            return false;
-        };
-        match self.root.strip_prefix('/') {
-            Some("") => self.scope == Scope::Subtree || rel.as_os_str().is_empty(),
-            Some(lit) => seg_match(&[At(lit)], rel.components(), self.scope),
-            None => false,
+    fn matches(&self, head: &RootHead) -> bool {
+        let mut depth = 0;
+        for part in self.root.split('/').filter(|part| !part.is_empty()) {
+            if head.names.get(depth).copied().flatten() != Some(part.as_bytes()) {
+                return false;
+            }
+            depth += 1;
         }
+        self.scope == Scope::Subtree || (head.len == depth && !head.more)
     }
 
     fn protection(&self) -> Protection {
@@ -621,8 +667,44 @@ const SYSTEM: &[SystemPath] = &[
     hard_root("/tmp"),
 ];
 
+const ROOT_HEAD: usize = 5;
+
+struct RootHead<'p> {
+    names: [Option<&'p [u8]>; ROOT_HEAD],
+    len: usize,
+    more: bool,
+}
+
+impl<'p> RootHead<'p> {
+    fn of(path: &'p Path) -> Option<Self> {
+        let mut comps = path.components();
+        if comps.next() != Some(Component::RootDir) {
+            return None;
+        }
+        let mut head = RootHead {
+            names: [None; ROOT_HEAD],
+            len: 0,
+            more: false,
+        };
+        for comp in comps {
+            if head.len == ROOT_HEAD {
+                head.more = true;
+                break;
+            }
+            let Component::Normal(name) = comp else {
+                head.more = true;
+                break;
+            };
+            head.names[head.len] = Some(name.as_encoded_bytes());
+            head.len += 1;
+        }
+        Some(head)
+    }
+}
+
 fn system_path(path: &Path) -> Option<&'static SystemPath> {
-    SYSTEM.iter().find(|entry| entry.matches(path))
+    let head = RootHead::of(path)?;
+    SYSTEM.iter().find(|entry| entry.matches(&head))
 }
 
 fn system_lock(path: &Path, allow_system: bool) -> Option<&'static SystemPath> {
@@ -829,25 +911,37 @@ const LOCKS: &[Lock] = &[
     subtree(HOME, &[AGENT, OneOfCi(AGENT_DIRS)], AGENT_CONFIG),
     subtree(
         HOME,
-        &[At(".t3/userdata"), OneOfCi(AGENT_FILES)],
+        &[At(".t3"), Ci("userdata"), OneOfCi(AGENT_FILES)],
         AGENT_CONFIG,
     ),
-    subtree(HOME, &[At(".pi/agent"), OneOfCi(AGENT_FILES)], AGENT_CONFIG),
-    subtree(HOME, &[At(".pi/agent"), OneOfCi(AGENT_DIRS)], AGENT_CONFIG),
-    subtree(HOME, &[At(".pi/agent/extensions")], AGENT_CONFIG),
+    subtree(
+        HOME,
+        &[At(".pi"), Ci("agent"), OneOfCi(AGENT_FILES)],
+        AGENT_CONFIG,
+    ),
+    subtree(
+        HOME,
+        &[At(".pi"), Ci("agent"), OneOfCi(AGENT_DIRS)],
+        AGENT_CONFIG,
+    ),
+    subtree(
+        HOME,
+        &[At(".pi"), Ci("agent"), Ci("extensions")],
+        AGENT_CONFIG,
+    ),
 ];
 
 const AGENT_LINKS: &[&[Seg]] = &[
     &[AGENT, Any],
-    &[At(".t3/userdata"), Any],
-    &[At(".pi/agent"), Any],
+    &[At(".t3"), Ci("userdata"), Any],
+    &[At(".pi"), Ci("agent"), Any],
 ];
 
 fn is_photos_library(path: &Path) -> bool {
-    path.components().any(|comp| match comp {
-        Component::Normal(name) => ends_with_ci(name.as_encoded_bytes(), ".photoslibrary"),
-        _ => false,
-    })
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|&byte| std::path::is_separator(char::from(byte)))
+        .any(|name| ends_with_ci(name, ".photoslibrary"))
 }
 
 fn user_lock(path: &Path, rels: &Rels) -> Option<Protection> {
@@ -856,18 +950,33 @@ fn user_lock(path: &Path, rels: &Rels) -> Option<Protection> {
             reason: MACOS_PRIVACY,
         });
     }
+    let default_config = rels.home.and_then(|rel| rel.strip_prefix(".config").ok());
+    let default_data = rels
+        .home
+        .and_then(|rel| rel.strip_prefix(".local/share").ok());
     LOCKS
         .iter()
-        .find(|lock| rels.hits(lock.at, lock.path, lock.scope))
+        .find(|lock| {
+            let default_root = match lock.at {
+                Anchor::Config => default_config,
+                Anchor::Data => default_data,
+                _ => None,
+            };
+            rels.hits(lock.at, lock.path, lock.scope)
+                || default_root
+                    .is_some_and(|rel| seg_match(lock.path, rel.components(), lock.scope))
+        })
         .map(Lock::protection)
 }
 
 fn is_tcc_skip(path: &Path, home_rel: Option<&Path>) -> bool {
     is_photos_library(path)
         || home_rel.is_some_and(|rel| {
+            let first = next_name(&mut rel.components());
             LOCKS.iter().any(|lock| {
                 lock.tcc
                     && matches!(lock.at, Anchor::Home)
+                    && lock.path.first().is_none_or(|seg| seg.may_lead(first))
                     && seg_match(lock.path, rel.components(), Scope::Subtree)
             })
         })
@@ -876,6 +985,7 @@ fn is_tcc_skip(path: &Path, home_rel: Option<&Path>) -> bool {
 struct Rule {
     at: Anchor,
     path: &'static [Seg],
+    scope: Scope,
     verdict: Verdict,
     reason: &'static str,
     bulk: bool,
@@ -887,6 +997,7 @@ const fn rule(at: Anchor, path: &'static [Seg], verdict: Verdict, reason: &'stat
     Rule {
         at,
         path,
+        scope: Scope::Subtree,
         verdict,
         reason,
         bulk: matches!(verdict, Verdict::Cache | Verdict::Junk),
@@ -900,6 +1011,13 @@ const fn tool_managed(at: Anchor, path: &'static [Seg]) -> Rule {
 }
 
 impl Rule {
+    const fn exact(self) -> Self {
+        Self {
+            scope: Scope::Exact,
+            ..self
+        }
+    }
+
     const fn bulk(self) -> Self {
         Self { bulk: true, ..self }
     }
@@ -992,7 +1110,11 @@ const RULES: &[Rule] = &[
     .bulk(),
     rule(
         HOME,
-        &[At("Library/Application Support/Claude"), Ci("vm_bundles")],
+        &[
+            At("Library/Application Support"),
+            Ci("Claude"),
+            Ci("vm_bundles"),
+        ],
         Verdict::Unused,
         "Claude Desktop VM bundles · re-downloads on launch",
     )
@@ -1001,7 +1123,8 @@ const RULES: &[Rule] = &[
     rule(
         HOME,
         &[
-            At("Library/Application Support/Claude"),
+            At("Library/Application Support"),
+            Ci("Claude"),
             OneOfCi(ELECTRON_CACHES),
         ],
         Verdict::Llm,
@@ -1012,7 +1135,8 @@ const RULES: &[Rule] = &[
     rule(
         HOME,
         &[
-            At("Library/Application Support/Cursor"),
+            At("Library/Application Support"),
+            Ci("Cursor"),
             OneOfCi(ELECTRON_CACHES),
         ],
         Verdict::Llm,
@@ -1024,7 +1148,7 @@ const RULES: &[Rule] = &[
         HOME,
         &[
             At("Library/Application Support"),
-            Prefix("t3code"),
+            PrefixCi("t3code"),
             OneOfCi(ELECTRON_CACHES),
         ],
         Verdict::Llm,
@@ -1351,6 +1475,21 @@ const RULES: &[Rule] = &[
         "npm package cache · safe to clear",
     )
     .fast(),
+    rule(
+        HOME,
+        &[At(".npm")],
+        Verdict::Yours,
+        "npm folder · open to clear its package cache inside",
+    )
+    .exact()
+    .manual_only(),
+    rule(
+        HOME,
+        &[At(".npm")],
+        Verdict::Yours,
+        "npm data · only its _cacache folder is a cache",
+    )
+    .manual_only(),
     rule(
         HOME,
         &[At(".bun/install/cache")],
@@ -1705,7 +1844,7 @@ impl Matched {
 fn path_rule(rels: &Rels) -> Option<&'static Rule> {
     RULES
         .iter()
-        .find(|rule| rels.hits(rule.at, rule.path, Scope::Subtree))
+        .find(|rule| rels.hits(rule.at, rule.path, rule.scope))
 }
 
 fn matched(path: &Path, rels: &Rels, is_symlink: bool, allow_system: bool) -> Option<Matched> {
@@ -1865,7 +2004,7 @@ pub fn traversal_policy(path: &Path, xdg: &XdgDirs, scope: TraversalScope<'_>) -
             .exclude
             .is_some_and(|excluded| excluded.starts_with(path));
     if !forced_list {
-        let below_cache_root = rels.cache.map_or(0, |rel| rel.components().count());
+        let below_cache_root = rels.cache.map_or(0, |rel| rel.components().take(4).count());
         if scope.depth > 1 && below_cache_root == 2 {
             return if scope.browsing && !is_opaque_fast_sum(path, &rels) {
                 TraversalPolicy::CacheListing
@@ -1977,7 +2116,8 @@ pub(crate) fn directory_scan(
 }
 
 pub(crate) fn is_tcc_skip_dir(path: &Path, xdg: &XdgDirs) -> bool {
-    is_tcc_skip(path, path.strip_prefix(&xdg.home).ok())
+    let plain = is_plain(path.as_os_str().as_encoded_bytes());
+    is_tcc_skip(path, strip(path, plain, &xdg.home))
 }
 
 pub(crate) fn is_cache_entry(path: &Path, xdg: &XdgDirs) -> bool {
@@ -2017,7 +2157,9 @@ fn is_claude_home(name: &[u8]) -> bool {
 }
 
 fn is_desktop_ai_app(name: &[u8]) -> bool {
-    name == b"Claude" || name == b"Cursor" || name.starts_with(b"t3code")
+    name.eq_ignore_ascii_case(b"Claude")
+        || name.eq_ignore_ascii_case(b"Cursor")
+        || starts_with_ci(name, "t3code")
 }
 
 fn is_tool_managed_app(name: &[u8]) -> bool {

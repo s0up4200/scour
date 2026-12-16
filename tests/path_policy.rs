@@ -213,7 +213,14 @@ fn tool_managed_folders_keep_installed_dependencies_out_of_quick_clean_and_bulk_
 fn desktop_ai_app_caches_bulk_mark_while_logs_and_vm_bundles_stay_manual() {
     let xdg = macos("/Users/alice");
     let support = at(&xdg, "Library/Application Support");
-    for app in ["Claude", "Cursor", "t3code", "t3code-nightly"] {
+    for app in [
+        "Claude",
+        "Cursor",
+        "t3code",
+        "t3code-nightly",
+        "CURSOR",
+        "T3Code-Nightly",
+    ] {
         for cache in [
             "Cache",
             "Code Cache",
@@ -405,6 +412,9 @@ fn locks_carry_the_reason_of_the_rule_that_matched() {
             ".grok/auth.json",
             ".cursor/skills-cursor",
             ".pi/agent/settings.json",
+            ".pi/Agent/auth.json",
+            ".t3/USERDATA/statev2.sqlite",
+            ".t3/UserData/settings.json",
             ".pi/agent/skills/omarchy",
             ".pi/agent/extensions/omarchy",
         ] {
@@ -693,6 +703,7 @@ fn home_level_build_caches_and_npm_stay_whole_while_their_caches_clean() {
         (npm.verdict, npm.bulk, npm.quick),
         (Verdict::Yours, false, QuickCleanPolicy::DescendContainer)
     );
+    let npm_reason = npm.reason;
     for rel in [".npm/_cacache", ".npm/_cacache/content-v2/sha512/ab"] {
         let s = seen(&xdg, &at(&xdg, rel), true);
         assert_eq!(
@@ -705,7 +716,24 @@ fn home_level_build_caches_and_npm_stay_whole_while_their_caches_clean() {
             "{rel}"
         );
     }
-    assert!(!seen(&xdg, &at(&xdg, ".npm/_logs"), true).bulk);
+    let stale_npm = classify_path(&at(&xdg, ".npm"), true, false, 0, NOW, &xdg);
+    assert_eq!(
+        (stale_npm.verdict, stale_npm.reason.as_str()),
+        (Verdict::Yours, npm_reason.as_str())
+    );
+    for rel in [
+        ".npm/_logs",
+        ".npm/_npx/42c4/node_modules",
+        ".npm/_npx/42c4/node_modules/typescript",
+    ] {
+        let s = seen(&xdg, &at(&xdg, rel), true);
+        assert_eq!(
+            (s.verdict, s.bulk, s.quick),
+            (Verdict::Yours, false, QuickCleanPolicy::ExcludeSubtree),
+            "{rel}"
+        );
+        assert_ne!(s.reason, npm_reason, "{rel}");
+    }
 }
 
 #[test]
@@ -732,7 +760,7 @@ fn files_inside_leaf_cache_folders_inherit_the_folder_rule() {
             "index.crates.io-1949cf8c6b5b557f/serde-1.0.0.crate",
         ] {
             let path = at(&xdg, leaf).join(inner);
-            let s = seen(&xdg, &path, inner.ends_with(".crate"));
+            let s = seen(&xdg, &path, !inner.ends_with(".crate"));
             assert_eq!(
                 (s.verdict, s.reason, s.bulk),
                 (verdict, root.reason.clone(), true),
@@ -768,10 +796,54 @@ fn rules_anchor_to_xdg_folders_and_home_instead_of_matching_names() {
         Path::new("/srv/alice-config/chromium"),
         Protection::EntireSubtree { reason: BROWSER },
     );
-    assert_eq!(
-        protection(&at(&xdg, ".config/gh"), &xdg, false),
-        Protection::Unprotected
+    for rel in [
+        ".config/gh",
+        ".config/gh/hosts.yml",
+        ".local/share/keyrings/login.keyring",
+        ".local/share/opencode/auth.json",
+    ] {
+        assert_locked(
+            &xdg,
+            &at(&xdg, rel),
+            Protection::EntireSubtree {
+                reason: CREDENTIALS,
+            },
+        );
+    }
+    let mut slashed = linux("/home/alice");
+    slashed.home = PathBuf::from("/home/alice/");
+    for xdg in [linux("/home/alice"), slashed] {
+        for path in [
+            "/home/alice/.ssh",
+            "/home/alice//.ssh/id_ed25519",
+            "/home/alice/./.aws/credentials",
+            "/home/alice/.config/gh/",
+        ] {
+            assert_locked(
+                &xdg,
+                Path::new(path),
+                Protection::EntireSubtree {
+                    reason: CREDENTIALS,
+                },
+            );
+        }
+    }
+    let mut cache_in_config = linux("/home/alice");
+    cache_in_config.cache = at(&cache_in_config, ".config");
+    let gh = at(&cache_in_config, ".config/gh");
+    assert_locked(
+        &cache_in_config,
+        &gh,
+        Protection::EntireSubtree {
+            reason: CREDENTIALS,
+        },
     );
+    assert!(!is_bulk_mark_safe(
+        &gh,
+        Verdict::Cache,
+        &cache_in_config,
+        false
+    ));
     let store = seen(&xdg, Path::new("/srv/alice-data/pnpm/store"), true);
     assert_eq!((store.verdict, store.bulk), (Verdict::Cache, true));
     let vitest = seen(&xdg, Path::new("/srv/alice-data/vitest"), true);
