@@ -184,6 +184,7 @@ impl Preferences {
 
 impl DirTree {
     pub(crate) fn refresh_quick_clean(&mut self, xdg: &XdgDirs) {
+        self.totals.take();
         self.quick_clean =
             crate::scanner::collect_quick_clean(&self.nodes, self.root, xdg, &self.preferences);
         self.quick_clean.retain(|id| {
@@ -193,6 +194,7 @@ impl DirTree {
     }
 
     pub fn apply_preferences(&mut self, prefs: Preferences) {
+        self.totals.take();
         let has_not_system = !prefs.not_system.is_empty();
         let has_exclude = !prefs.exclude.is_empty();
         if has_not_system || (self.single_path_mode && has_exclude) {

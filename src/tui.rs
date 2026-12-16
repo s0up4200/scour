@@ -5,6 +5,7 @@ use crate::delete::{
     apply_delete_outcome, collapse_nested, effective_action, execute_delete_plan, plan_delete,
 };
 use crate::format::{self, shorten_home};
+use crate::links::Selection;
 use crate::model::{Category, DirTree, Node, NodeId, ScanProgress, Verdict};
 use crate::preferences::{Preferences, SortMode};
 use crate::scanner::{
@@ -21,6 +22,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
@@ -269,6 +271,7 @@ struct App {
     item_state: ListState,
     cat_state: ListState,
     marked: HashMap<NodeId, Mark>,
+    selections: RefCell<VecDeque<(Vec<NodeId>, Selection)>>,
     changed_since_marked: usize,
     filter: FilterMode,
     sort: SortMode,
@@ -315,6 +318,7 @@ impl App {
             item_state,
             cat_state,
             marked: HashMap::new(),
+            selections: RefCell::default(),
             changed_since_marked: 0,
             filter: FilterMode::All,
             search_active: false,
@@ -404,6 +408,7 @@ impl App {
     }
 
     fn show(&mut self, mut tree: DirTree, growing: bool, place: Option<Place>) -> usize {
+        self.selections.get_mut().clear();
         tree.apply_preferences(self.opts.preferences.clone());
         let earlier = self.tree.replace(tree).filter(|_| growing);
         self.growing = growing;
@@ -536,6 +541,7 @@ impl App {
             }
             let succeeded_ids: Vec<NodeId> = outcome.succeeded.iter().map(|(id, _)| *id).collect();
             let summary = if let Some(tree) = self.tree.as_mut() {
+                self.selections.get_mut().clear();
                 apply_delete_outcome(tree, outcome)
             } else {
                 return;
@@ -669,7 +675,7 @@ impl App {
 
         match self.sort {
             SortMode::Size => {
-                ids.sort_unstable_by(|a, b| tree.node(*b).size.cmp(&tree.node(*a).size));
+                ids.sort_by_key(|&id| std::cmp::Reverse(tree.node(id).size));
             }
             SortMode::Age => {
                 ids.sort_unstable_by(|a, b| {
@@ -721,14 +727,24 @@ impl App {
             .collect()
     }
 
-    fn marked_stats(&self) -> (usize, u64) {
+    fn selection(&self, tree: &DirTree, ids: Vec<NodeId>) -> Selection {
+        let mut recent = self.selections.borrow_mut();
+        if let Some((_, selection)) = recent.iter().find(|(key, _)| *key == ids) {
+            return *selection;
+        }
+        let selection = tree.selection(ids.iter().copied());
+        recent.push_front((ids, selection));
+        recent.truncate(4);
+        selection
+    }
+
+    fn marked_stats(&self) -> (usize, Selection) {
         let Some(tree) = &self.tree else {
-            return (0, 0);
+            return (0, Selection::default());
         };
         let ids = self.review_targets(tree);
         let collapsed = collapse_nested(tree, &ids);
-        let bytes: u64 = collapsed.iter().map(|&id| tree.node(id).size).sum();
-        (collapsed.len(), bytes)
+        (collapsed.len(), self.selection(tree, collapsed))
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -1336,6 +1352,12 @@ impl App {
         if summary.permanent_count > 0 {
             parts.push(format!("Deleted {}", format::bytes(summary.permanent_bytes)));
         }
+        if summary.shared_bytes > 0 {
+            parts.push(format!(
+                "{} still linked elsewhere",
+                format::bytes(summary.shared_bytes)
+            ));
+        }
         if summary.trashed_count > 0 {
             parts.push(format!("Trashed {}", format::bytes(summary.trashed_bytes)));
         }
@@ -1454,6 +1476,15 @@ pub fn run(opts: TuiOptions) -> io::Result<()> {
         app.opts.preferences.save_sort(app.sort)?;
     }
     Ok(())
+}
+
+fn selection_label(selection: Selection) -> String {
+    let size = format::bytes(selection.size);
+    if selection.shared == 0 {
+        size
+    } else {
+        format!("{size}, {} shared", format::bytes(selection.shared))
+    }
 }
 
 fn draw_ui(frame: &mut Frame, app: &mut App) {
@@ -1706,7 +1737,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     }
     if marked_count > 0 {
         top_spans.push(Span::styled(
-            format!("  [MARKED: {marked_count} · {}]", format::bytes(marked_bytes)),
+            format!("  [MARKED: {marked_count} · {}]", selection_label(marked_bytes)),
             Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
         ));
     }
@@ -1947,7 +1978,11 @@ fn draw_items(frame: &mut Frame, area: Rect, app: &mut App, visible: &[NodeId]) 
 
                 let size_str = format!("{:>9}", format::bytes(n.size));
                 let size_color = size_color(t, n.size);
-                let bar = size_bar(n.size, max_size);
+                let bar = if n.shared.bytes() == 0 {
+                    size_bar(n.size, max_size)
+                } else {
+                    " shared ".to_string()
+                };
 
                 let raw_name = if show_full_rel {
                     shorten_home(&n.path, &tree.home_path)
@@ -2096,6 +2131,15 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId]) {
         fact("Files", Span::styled(format::count(node.file_count), Style::default().fg(t.fg))),
         fact("Changed", Span::styled(age, Style::default().fg(t.fg))),
     ];
+    if node.shared.bytes() > 0 {
+        lines.push(fact(
+            "Shared",
+            Span::styled(
+                format::bytes(node.shared.bytes()),
+                Style::default().fg(t.yellow),
+            ),
+        ));
+    }
     if !node.reason.is_empty() {
         lines.push(fact("Why", Span::styled(node.reason.clone(), t.verdict_style(node.verdict))));
     }
@@ -2275,11 +2319,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         let preview = match parse_age_days(input) {
             Some(days) => {
                 let ids = app.age_matches(days).ids;
-                let bytes: u64 = app.tree.as_ref().map_or(0, |tree| {
-                    collapse_nested(tree, &ids).iter().map(|&id| tree.node(id).size).sum()
+                let selection = app.tree.as_ref().map_or_else(Selection::default, |tree| {
+                    app.selection(tree, collapse_nested(tree, &ids))
                 });
                 Span::styled(
-                    format!("   {} item(s) · {}", ids.len(), format::bytes(bytes)),
+                    format!("   {} item(s) · {}", ids.len(), selection_label(selection)),
                     Style::default().fg(t.fg),
                 )
             }
@@ -2330,7 +2374,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let line = if marked_count > 0 {
         Line::from(vec![
             Span::styled(
-                format!(" {marked_count} marked ({}) ", format::bytes(marked_bytes)),
+                format!(" {marked_count} marked ({}) ", selection_label(marked_bytes)),
                 Style::default().fg(t.badge_fg).bg(t.bright_red).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -2377,19 +2421,25 @@ fn draw_confirm_modal(
     let Some(tree) = &app.tree else { return };
     let t = &app.theme;
     let count = plan.items.len();
-    let mut permanent = 0u64;
-    let mut trash = 0u64;
-    for row in &plan.items {
-        if !excluded.contains(&row.id) {
-            let bytes = tree.node(row.id).size;
-            match row.action {
-                EffectiveAction::Permanent => permanent = permanent.saturating_add(bytes),
-                EffectiveAction::Trash => trash = trash.saturating_add(bytes),
-            }
-        }
-    }
-    let modal = centered_rect(100, (count.min(30) as u16 + 6).min(area.height), area);
-    let height = modal.height.saturating_sub(6) as usize;
+    let selected = |action| {
+        plan.items
+            .iter()
+            .filter(move |row| row.action == action && !excluded.contains(&row.id))
+            .map(|row| row.id)
+    };
+    let deleted = app.selection(tree, selected(EffectiveAction::Permanent).collect());
+    let shared = deleted.shared;
+    let permanent = deleted.reclaimable();
+    let trash = app
+        .selection(tree, selected(EffectiveAction::Trash).collect())
+        .size;
+    let overhead = 6 + u16::from(shared > 0);
+    let modal = centered_rect(
+        100,
+        (count.min(30) as u16 + overhead).min(area.height),
+        area,
+    );
+    let height = modal.height.saturating_sub(overhead) as usize;
     let start = cursor.saturating_sub(height / 2).min(count.saturating_sub(height));
     let title = if plan.dry_run { " DRY RUN " } else { " Review deletions " };
     let mut lines = vec![
@@ -2399,6 +2449,12 @@ fn draw_confirm_modal(
             Span::styled(format!("Trash {}", format::bytes(trash)), Style::default().fg(t.yellow)),
         ]),
     ];
+    if shared > 0 {
+        lines.push(Line::from(format!(
+            " {} still linked elsewhere",
+            format::bytes(shared)
+        )));
+    }
     for (index, row) in plan.items.iter().enumerate().skip(start).take(height) {
         let (tag, color) = if excluded.contains(&row.id) {
             ("SKIP ", t.fg_muted)
@@ -3550,6 +3606,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn review_warns_only_when_a_link_will_remain() {
+        let tmp = crate::testdir::TestDir::new("link-review");
+        std::fs::write(tmp.path().join("one"), vec![1; 32768]).unwrap();
+        std::fs::hard_link(tmp.path().join("one"), tmp.path().join("two")).unwrap();
+        let mut app = app_showing(tmp.path());
+        assert!(screen_of_width(&mut app, 90).contains(" shared "));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen_of_width(&mut app, 120).contains(" shared)"));
+        for key in [' ', 'x', 'p'] {
+            press(&mut app, KeyCode::Char(key));
+        }
+        assert!(!screen_of_width(&mut app, 90).contains("still linked"));
+        press(&mut app, KeyCode::Char(' '));
+        let shown = screen_of_width(&mut app, 90);
+        assert!(
+            shown.contains("still linked") && shown.contains("Permanent 0 B"),
+            "{shown}"
+        );
+        press(&mut app, KeyCode::Enter);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.deleting.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_delete();
+            std::thread::yield_now();
+        }
+        assert!(
+            flash_text(&app).contains("still linked"),
+            "{}",
+            flash_text(&app)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn review_skips_children_of_a_folder_being_deleted() {
         let tmp = crate::testdir::TestDir::new("review-in-flight");
         std::fs::create_dir(tmp.path().join("parent")).unwrap();
@@ -3570,7 +3660,7 @@ mod tests {
             assert!(app.deleting.is_some());
             press(&mut app, KeyCode::Char('x'));
             assert!(matches!(app.overlay, Overlay::None));
-            assert_eq!(app.marked_stats(), (0, 0));
+            assert_eq!(app.marked_stats(), (0, Selection::default()));
         }
     }
 

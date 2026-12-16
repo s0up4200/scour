@@ -4,6 +4,7 @@ use crate::classify::{
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
+use crate::links::{LinkBatch, LinkCombiner, SharedLinks, WalkLinks};
 use crate::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, SystemHint, Verdict};
 use crate::preferences::Preferences;
 #[cfg(unix)]
@@ -69,11 +70,68 @@ pub(crate) fn path_display_name(path: &Path) -> String {
 #[derive(Default)]
 pub(crate) struct SumAcc {
     bytes: AtomicU64,
+    links: OnceLock<Vec<Mutex<Vec<u32>>>>,
     files: AtomicU64,
     newest_mtime: AtomicI64,
 }
 
 impl SumAcc {
+    pub(crate) fn add_links(&self, links: Vec<u32>) {
+        if links.is_empty() {
+            return;
+        }
+        let shards = self
+            .links
+            .get_or_init(|| (0..io_threads()).map(|_| Mutex::default()).collect());
+        let index = rayon::current_thread_index().unwrap_or(0) % shards.len();
+        let mut slot = shards[index].lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_empty() {
+            *slot = links;
+        } else {
+            slot.extend_from_slice(&links);
+        }
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        self.links.get().is_some()
+    }
+
+    pub(crate) fn for_each_link(self: Arc<Self>, f: &mut dyn FnMut(u32)) {
+        if self.links.get().is_none() {
+            return;
+        }
+        match Arc::try_unwrap(self) {
+            Ok(acc) => {
+                for shard in acc.links.into_inner().unwrap_or_default() {
+                    let batch = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+                    for &id in &batch {
+                        f(id);
+                    }
+                }
+            }
+            Err(acc) => {
+                for shard in acc.links.get().unwrap() {
+                    let batch = shard.lock().unwrap_or_else(|e| e.into_inner());
+                    for &id in batch.as_slice() {
+                        f(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_links(&self) -> LinkBatch {
+        let Some(shards) = self.links.get() else {
+            return LinkBatch::default();
+        };
+        let mut out = Vec::new();
+        for shard in shards {
+            let batch = shard.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend_from_slice(&batch);
+        }
+        LinkBatch::from_vec(out)
+    }
+
     pub(crate) fn add(&self, bytes: u64, files: u64, newest_mtime: i64) {
         if bytes > 0 {
             self.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -110,6 +168,7 @@ pub(crate) struct RawNode {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
+    pub(crate) links: LinkBatch,
     pub(crate) file_count: u64,
     pub(crate) mtime_secs: i64,
     pub(crate) is_dir: bool,
@@ -133,6 +192,7 @@ impl RawNode {
             name,
             path,
             size: 0,
+            links: LinkBatch::default(),
             file_count: 0,
             mtime_secs: 0,
             is_dir,
@@ -171,6 +231,8 @@ pub(crate) struct NodeSink {
     next_id: AtomicUsize,
     nodes: Mutex<Vec<RawNode>>,
     cache_rows_left: Option<Mutex<usize>>,
+    #[cfg(unix)]
+    hardlinks: OnceLock<Arc<walk::HardlinkSet>>,
 }
 
 impl NodeSink {
@@ -180,7 +242,38 @@ impl NodeSink {
             next_id: AtomicUsize::new(first_id),
             nodes: Mutex::new(Vec::new()),
             cache_rows_left: None,
+            #[cfg(unix)]
+            hardlinks: OnceLock::new(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_hardlinks(&self, set: Arc<walk::HardlinkSet>) {
+        let _ = self.hardlinks.set(set);
+    }
+
+    fn snapshot_walk_links(&self) -> WalkLinks {
+        #[cfg(unix)]
+        {
+            if let Some(set) = self.hardlinks.get() {
+                return set.snapshot_walk_links();
+            }
+        }
+        WalkLinks::default()
+    }
+
+    fn take_walk_links(&mut self, collapse_single: bool) -> WalkLinks {
+        #[cfg(unix)]
+        {
+            if let Some(set) = self.hardlinks.take() {
+                return match Arc::try_unwrap(set) {
+                    Ok(owned) => owned.into_walk_links(collapse_single),
+                    Err(shared) => shared.snapshot_walk_links(),
+                };
+            }
+        }
+        let _ = collapse_single;
+        WalkLinks::default()
     }
 
     fn for_browsing() -> Self {
@@ -294,6 +387,7 @@ impl Scanned<'_> {
         let default_prefs = Preferences::default();
         let quick_clean = collect_quick_clean(&nodes, self.root, self.xdg, &default_prefs);
         DirTree {
+            totals: Default::default(),
             preferences: default_prefs,
             root: self.root,
             scan_path: path.clone(),
@@ -414,7 +508,7 @@ impl FolderRequest {
             return None;
         }
         let xdg = XdgDirs::from_home(self.home);
-        Some(assemble_on(expand_pool(), sink, &xdg, self.now))
+        Some(assemble_on(expand_pool(), sink, &xdg, self.now, false))
     }
 }
 
@@ -430,6 +524,20 @@ pub(crate) fn add_listing(tree: &mut DirTree, id: NodeId, mut fresh: Vec<Node>) 
             .map(|&child| &tree.node(child).path)
             .collect();
         fresh.retain(|node| !known.contains(&node.path));
+    }
+    if fresh.iter().any(|node| node.shared.has_entries()) {
+        let mut fresh_counts = std::collections::HashMap::new();
+        for node in &fresh {
+            node.shared.count_keys(&mut fresh_counts);
+        }
+        let mut existing_keys = HashSet::new();
+        tree.node(id).shared.collect_keys(&mut existing_keys);
+        for &child in &children {
+            tree.node(child).shared.collect_keys(&mut existing_keys);
+        }
+        for node in &mut fresh {
+            node.shared.collapse_external(&fresh_counts, &existing_keys);
+        }
     }
     let reclassified = fresh
         .iter()
@@ -513,9 +621,20 @@ impl<'a> Partial<'a> {
         let first_id = self.sink.first_id;
         let id_end = self.sink.next_id.load(Ordering::Relaxed);
         let mut raw = self.seen.clone();
+        // Snapshot subtree link IDs BEFORE snapshotting HardlinkSet so every raw_id is present.
+        for r in &mut raw {
+            if let Some(acc) = &r.subtree {
+                r.size = acc.bytes();
+                r.file_count = acc.files();
+                r.mtime_secs = r.mtime_secs.max(acc.newest_mtime());
+                r.links = acc.snapshot_links();
+                r.subtree = None;
+            }
+        }
+        let walk_links = self.sink.snapshot_walk_links();
         raw.sort_unstable_by_key(|r| r.id);
         let raw_ids: Vec<usize> = raw.iter().map(|r| r.id).collect();
-        let mut nodes = link(first_id, id_end, raw);
+        let mut nodes = link(first_id, id_end, raw, &walk_links);
 
         let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
         self.classes.resize_with(id_end - first_id, || None);
@@ -537,19 +656,22 @@ impl<'a> Partial<'a> {
 }
 
 fn assemble(sink: NodeSink, xdg: &XdgDirs, now_secs: i64) -> Vec<Node> {
-    assemble_on(io_pool(), sink, xdg, now_secs)
+    assemble_on(io_pool(), sink, xdg, now_secs, true)
 }
 
 fn assemble_on(
     pool: &rayon::ThreadPool,
-    sink: NodeSink,
+    mut sink: NodeSink,
     xdg: &XdgDirs,
     now_secs: i64,
+    collapse_single: bool,
 ) -> Vec<Node> {
     let first_id = sink.first_id;
+    let walk_links = sink.take_walk_links(collapse_single);
     let mut raw = sink.nodes.into_inner().unwrap_or_else(|e| e.into_inner());
     raw.sort_unstable_by_key(|r| r.id);
-    let mut nodes = link(first_id, sink.next_id.into_inner(), raw);
+    let mut nodes = link(first_id, sink.next_id.into_inner(), raw, &walk_links);
+    drop(walk_links);
 
     let sizes: Vec<u64> = nodes.iter().map(|n| n.size).collect();
     pool.install(|| {
@@ -570,7 +692,23 @@ fn order_children(node: &mut Node, sizes: &[u64], first_id: usize) {
         .sort_by(|a, b| sizes[b.0 - first_id].cmp(&sizes[a.0 - first_id]));
 }
 
-fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
+enum PendingLinks {
+    None,
+    Direct(LinkBatch),
+    Subtree(Arc<SumAcc>),
+}
+
+impl PendingLinks {
+    fn has_any(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Direct(b) => !b.is_empty(),
+            Self::Subtree(acc) => acc.has_links(),
+        }
+    }
+}
+
+fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>, walk_links: &WalkLinks) -> Vec<Node> {
     let mut dense = vec![NO_PARENT; id_end - first_id];
     for (index, r) in raw.iter().enumerate() {
         dense[r.id - first_id] = first_id + index;
@@ -587,6 +725,7 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
         }
     };
 
+    let mut pending = Vec::with_capacity(raw.len());
     let mut nodes: Vec<Node> = raw
         .into_iter()
         .enumerate()
@@ -599,7 +738,15 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
                 ),
                 None => (r.size, r.file_count, r.mtime_secs),
             };
+            let links = match r.subtree {
+                Some(acc) if acc.has_links() => PendingLinks::Subtree(acc),
+                Some(_) => PendingLinks::None,
+                None if !r.links.is_empty() => PendingLinks::Direct(r.links),
+                None => PendingLinks::None,
+            };
+            pending.push(links);
             Node {
+                shared: SharedLinks::default(),
                 id: NodeId(first_id + index),
                 parent: resolve_parent(r.parent),
                 name: r.name,
@@ -620,24 +767,52 @@ fn link(first_id: usize, id_end: usize, raw: Vec<RawNode>) -> Vec<Node> {
         })
         .collect();
 
+    let mut combiner = LinkCombiner::new(walk_links.table.len());
     for index in (0..nodes.len()).rev() {
+        let links = pending.pop().unwrap();
+        let has_direct = links.has_any();
+        let node = &nodes[index];
+        let mut size = if node.is_dir || !has_direct {
+            node.size
+        } else {
+            0
+        };
+        let children = node
+            .children
+            .iter()
+            .map(|&id| &nodes[id.0 - first_id])
+            .filter(|child| child.is_dir)
+            .map(|child| &child.shared);
+        let shared = combiner.combine(
+            walk_links,
+            has_direct,
+            |emit| match links {
+                PendingLinks::None => {}
+                PendingLinks::Direct(batch) => {
+                    for &id in batch.as_slice() {
+                        emit(id);
+                    }
+                }
+                PendingLinks::Subtree(acc) => acc.for_each_link(emit),
+            },
+            children,
+            &mut size,
+        );
+        nodes[index].shared = shared;
+        nodes[index].size = size;
         let Some(parent) = nodes[index].parent.filter(|p| p.0 >= first_id) else {
             continue;
         };
-        let child = &nodes[index];
-        let (id, is_dir, size, file_count, mtime_secs) = (
-            child.id,
-            child.is_dir,
-            child.size,
-            child.file_count,
-            child.mtime_secs,
-        );
-        let parent = &mut nodes[parent.0 - first_id];
-        parent.children.push(id);
-        if is_dir {
-            parent.size = parent.size.saturating_add(size);
-            parent.file_count = parent.file_count.saturating_add(file_count);
-            parent.mtime_secs = parent.mtime_secs.max(mtime_secs);
+        let (ancestors, rest) = nodes.split_at_mut(index);
+        let child = &rest[0];
+        let parent = &mut ancestors[parent.0 - first_id];
+        parent.children.push(child.id);
+        if child.is_dir {
+            parent.size = parent
+                .size
+                .saturating_add(child.size.saturating_sub(child.shared.bytes()));
+            parent.file_count = parent.file_count.saturating_add(child.file_count);
+            parent.mtime_secs = parent.mtime_secs.max(child.mtime_secs);
         }
     }
 
@@ -795,7 +970,12 @@ pub(crate) fn collect_quick_clean(
     let containers = QuickCleanContainers::new(xdg);
     let mut out = Vec::new();
     collect_quick_clean_rec(nodes, root_id, xdg, prefs, &containers, 0, &mut out);
-    out.sort_unstable_by(|a, b| nodes[b.0].size.cmp(&nodes[a.0].size));
+    out.sort_unstable_by(|a, b| {
+        nodes[b.0]
+            .size
+            .cmp(&nodes[a.0].size)
+            .then_with(|| nodes[a.0].path.cmp(&nodes[b.0].path))
+    });
     out
 }
 
@@ -1393,6 +1573,7 @@ mod tests {
             let p = PathBuf::from(path);
             let c = classify_path(&p, true, false, now, now, &xdg);
             Node {
+                shared: Default::default(),
                 id: NodeId(id),
                 parent: parent.map(NodeId),
                 name: name.to_string(),
@@ -1413,6 +1594,7 @@ mod tests {
         };
 
         let mut tree = DirTree {
+            totals: Default::default(),
             preferences: Preferences::default(),
             root: NodeId(0),
             scan_path: PathBuf::from("/var/git"),

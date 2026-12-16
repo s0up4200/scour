@@ -30,6 +30,8 @@ The interface supports these actions:
 - `scour` locks system directories, SSH keys, GPG keys, keyrings, browser profiles, and agent credentials. It refuses to delete them even if you press a direct delete key.
 - On Linux and macOS, `scour` stays on one filesystem. A scan does not count a disk, a network share, or a btrfs subvolume inside the scanned folder, and a permanent delete leaves it in place.
 
+A folder marked `shared` includes files with hard links elsewhere (`shared_bytes` in JSON). Quick Clean counts their space once, and only if it includes every link.
+
 In review, `p`, `t` and `a` choose permanent deletion, Trash and Smart for the batch, and uppercase applies to the selected row. After cleanup, the change in free space includes other disk activity during the operation.
 
 Do not press `Shift+Delete` or `Alt+Shift+D` on files that you want to keep. Those keys permanently delete regular files without moving them to the Trash.

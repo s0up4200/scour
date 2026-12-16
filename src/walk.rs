@@ -3,6 +3,7 @@ use crate::classify::{
     is_tcc_skip_dir, system_hint_targets, system_reason,
 };
 use crate::disk::XdgDirs;
+use crate::links::{Key, LinkBatch, LinkTable, ShardEntries, WalkLinks};
 use crate::model::{ScanProgress, SystemHint};
 use crate::scanner::{
     MAX_DEPTH, NO_PARENT, NodeSink, RawNode, SumAcc, expand_pool, io_pool, path_display_name,
@@ -16,7 +17,7 @@ use std::ffi::{CStr, OsStr};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_os = "macos")]
@@ -53,11 +54,47 @@ impl Hasher for FxHasher {
     }
 }
 
-type LinkMap = HashMap<(u64, u64), i64, BuildHasherDefault<FxHasher>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinkStat {
+    mtime: i64,
+    size: u64,
+    nlink: u64,
+}
 
-struct HardlinkSet {
-    shards: Vec<Mutex<LinkMap>>,
+enum ShardMap {
+    SingleDev(HashMap<u64, u32, BuildHasherDefault<FxHasher>>),
+    MultiDev(HashMap<(u64, u64), u32, BuildHasherDefault<FxHasher>>),
+}
+
+impl ShardMap {
+    fn new(single_dev: bool) -> Self {
+        if single_dev {
+            Self::SingleDev(HashMap::default())
+        } else {
+            Self::MultiDev(HashMap::default())
+        }
+    }
+}
+
+struct HardlinkShard {
+    map: ShardMap,
+    entries: ShardEntries,
+}
+
+impl HardlinkShard {
+    fn new(single_dev: bool) -> Self {
+        Self {
+            map: ShardMap::new(single_dev),
+            entries: ShardEntries::default(),
+        }
+    }
+}
+
+pub(crate) struct HardlinkSet {
+    fixed_dev: Option<u64>,
+    shards: Vec<Mutex<HardlinkShard>>,
     filter: Option<OnceLock<Vec<AtomicU64>>>,
+    any_multi: AtomicBool,
 }
 
 struct LinkSlot {
@@ -67,12 +104,15 @@ struct LinkSlot {
 }
 
 impl HardlinkSet {
-    fn new(answers_lookups: bool) -> Self {
+    fn new(answers_lookups: bool, fixed_dev: Option<u64>) -> Self {
+        let single_dev = fixed_dev.is_some();
         Self {
+            fixed_dev,
             shards: (0..HARDLINK_SHARDS)
-                .map(|_| Mutex::new(LinkMap::default()))
+                .map(|_| Mutex::new(HardlinkShard::new(single_dev)))
                 .collect(),
             filter: answers_lookups.then(OnceLock::new),
+            any_multi: AtomicBool::new(false),
         }
     }
 
@@ -84,20 +124,60 @@ impl HardlinkSet {
         }
     }
 
-    fn insert(&self, dev: u64, ino: u64, mtime: i64) -> bool {
+    #[inline]
+    fn note_multi(&self) {
+        if !self.any_multi.load(Ordering::Relaxed) {
+            self.any_multi.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn insert(&self, dev: u64, ino: u64, stat: LinkStat) -> (bool, u32) {
         let slot = Self::slot(ino);
-        let fresh = match self.shards[slot.shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry((dev, ino))
-        {
-            Entry::Vacant(vacant) => {
-                vacant.insert(mtime);
-                true
+        let (fresh, local_idx, non_empty) = {
+            let mut shard = self.shards[slot.shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let HardlinkShard { map, entries } = &mut *shard;
+            match map {
+                ShardMap::SingleDev(m) => match m.entry(ino) {
+                    Entry::Vacant(vacant) => {
+                        let idx = entries.push(stat.size, stat.mtime, stat.nlink);
+                        assert!(idx < (1 << 24), "too many hardlinks in one shard");
+                        vacant.insert(idx);
+                        (true, idx, stat.size > 0)
+                    }
+                    Entry::Occupied(occ) => {
+                        let idx = *occ.get();
+                        let (sz, _, _, _) = entries.get(idx);
+                        if sz > 0 {
+                            entries.mark_multi(idx);
+                        }
+                        (false, idx, sz > 0)
+                    }
+                },
+                ShardMap::MultiDev(m) => match m.entry((dev, ino)) {
+                    Entry::Vacant(vacant) => {
+                        let idx = entries.push(stat.size, stat.mtime, stat.nlink);
+                        assert!(idx < (1 << 24), "too many hardlinks in one shard");
+                        vacant.insert(idx);
+                        (true, idx, stat.size > 0)
+                    }
+                    Entry::Occupied(occ) => {
+                        let idx = *occ.get();
+                        let (sz, _, _, _) = entries.get(idx);
+                        if sz > 0 {
+                            entries.mark_multi(idx);
+                        }
+                        (false, idx, sz > 0)
+                    }
+                },
             }
-            Entry::Occupied(_) => false,
         };
-        if fresh && let Some(filter) = &self.filter {
+        if !fresh {
+            if non_empty {
+                self.note_multi();
+            }
+        } else if let Some(filter) = &self.filter {
             let words = filter.get_or_init(|| {
                 (0..HARDLINK_FILTER_WORDS)
                     .map(|_| AtomicU64::new(0))
@@ -105,20 +185,232 @@ impl HardlinkSet {
             });
             words[slot.word].fetch_or(slot.mask, Ordering::Relaxed);
         }
-        fresh
+        (fresh, ((slot.shard as u32) << 24) | local_idx)
     }
 
-    fn counted_mtime(&self, dev: u64, ino: u64) -> Option<i64> {
+    fn lookup(&self, dev: u64, ino: u64) -> Option<(u32, LinkStat)> {
+        if self.fixed_dev.is_some_and(|d| d != dev) {
+            return None;
+        }
         let words = self.filter.as_ref()?.get()?;
         let slot = Self::slot(ino);
         if words[slot.word].load(Ordering::Relaxed) & slot.mask != slot.mask {
             return None;
         }
-        self.shards[slot.shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(dev, ino))
-            .copied()
+        let (local_idx, stat) = {
+            let mut shard = self.shards[slot.shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let local_idx = match &shard.map {
+                ShardMap::SingleDev(m) => *m.get(&ino)?,
+                ShardMap::MultiDev(m) => *m.get(&(dev, ino))?,
+            };
+            let (size, mtime, nlink, _) = shard.entries.get(local_idx);
+            if size > 0 {
+                shard.entries.mark_multi(local_idx);
+            }
+            (
+                local_idx,
+                LinkStat {
+                    mtime,
+                    size,
+                    nlink: nlink as u64,
+                },
+            )
+        };
+        if stat.size > 0 {
+            self.note_multi();
+        }
+        let raw_id = ((slot.shard as u32) << 24) | local_idx;
+        Some((raw_id, stat))
+    }
+
+    pub(crate) fn into_walk_links(self, collapse_single: bool) -> WalkLinks {
+        let fixed_dev = self.fixed_dev;
+        let has_multi = self.any_multi.into_inner();
+        drop(self.filter);
+
+        if collapse_single && !has_multi {
+            let mut any_entries = false;
+            let mut shard_entries = Vec::with_capacity(self.shards.len());
+            for m in self.shards {
+                let shard = m.into_inner().unwrap_or_else(|e| e.into_inner());
+                drop(shard.map);
+                if shard.entries.len() > 0 {
+                    any_entries = true;
+                }
+                shard_entries.push(shard.entries);
+            }
+            return if any_entries {
+                WalkLinks::all_external(shard_entries)
+            } else {
+                WalkLinks::default()
+            };
+        }
+
+        let mut offsets = Vec::with_capacity(self.shards.len() + 1);
+        let mut total_raw = 0usize;
+        let mut total_multi = 0usize;
+        let mut total_single = 0usize;
+        let mut shards: Vec<HardlinkShard> = Vec::with_capacity(self.shards.len());
+        for m in self.shards {
+            let shard = m.into_inner().unwrap_or_else(|e| e.into_inner());
+            offsets.push(total_raw);
+            let len = shard.entries.len();
+            total_raw += len;
+            for idx in 0..len {
+                let (size, _, _, multi) = shard.entries.get(idx as u32);
+                if size == 0 {
+                    continue;
+                }
+                if collapse_single && !multi {
+                    total_single += 1;
+                } else {
+                    total_multi += 1;
+                }
+            }
+            shards.push(shard);
+        }
+        offsets.push(total_raw);
+
+        if total_multi == 0 && total_single == 0 {
+            return WalkLinks::default();
+        }
+
+        let mut remap = vec![u32::MAX; total_raw];
+        let mut bytes = Vec::with_capacity(total_multi);
+        let mut totals = Vec::with_capacity(total_multi);
+        let mut single_sizes = Vec::with_capacity(total_single);
+        let mut inos = if fixed_dev.is_some() {
+            Vec::with_capacity(total_multi)
+        } else {
+            Vec::new()
+        };
+        let mut keys: Vec<Key> = if fixed_dev.is_none() {
+            Vec::with_capacity(total_multi)
+        } else {
+            Vec::new()
+        };
+
+        for (shard_idx, shard) in shards.into_iter().enumerate() {
+            let base = offsets[shard_idx];
+            let entries = shard.entries;
+            if collapse_single {
+                for idx in 0..entries.len() {
+                    let (size, _, _, multi) = entries.get(idx as u32);
+                    if size == 0 || multi {
+                        continue;
+                    }
+                    let sidx = single_sizes.len() as u32;
+                    assert!(sidx < ((1 << 31) - 1), "too many external hardlinks");
+                    single_sizes.push(size);
+                    remap[base + idx] = (1 << 31) | sidx;
+                }
+            }
+            match shard.map {
+                ShardMap::SingleDev(mut m) => {
+                    for (ino, idx) in m.drain() {
+                        let (size, _, nlink, multi) = entries.get(idx);
+                        if size == 0 || (collapse_single && !multi) {
+                            continue;
+                        }
+                        let dense = bytes.len() as u32;
+                        assert!(dense < (1 << 31), "too many shared hardlinks");
+                        remap[base + idx as usize] = dense;
+                        inos.push(ino);
+                        bytes.push(size);
+                        totals.push(nlink);
+                    }
+                }
+                ShardMap::MultiDev(mut m) => {
+                    for ((dev, ino), idx) in m.drain() {
+                        let (size, _, nlink, multi) = entries.get(idx);
+                        if size == 0 || (collapse_single && !multi) {
+                            continue;
+                        }
+                        let dense = bytes.len() as u32;
+                        assert!(dense < (1 << 31), "too many shared hardlinks");
+                        remap[base + idx as usize] = dense;
+                        keys.push((ino, dev));
+                        bytes.push(size);
+                        totals.push(nlink);
+                    }
+                }
+            }
+        }
+
+        let table = match fixed_dev {
+            Some(dev) if !bytes.is_empty() => LinkTable::single_dev(dev, inos, bytes, totals),
+            _ if !bytes.is_empty() => LinkTable::multi_dev(keys, bytes, totals),
+            _ => LinkTable::default(),
+        };
+        WalkLinks::remapped(table, offsets, remap, single_sizes)
+    }
+
+    pub(crate) fn snapshot_walk_links(&self) -> WalkLinks {
+        let fixed_dev = self.fixed_dev;
+        let mut bytes = Vec::new();
+        let mut totals = Vec::new();
+        let mut inos = Vec::new();
+        let mut keys: Vec<Key> = Vec::new();
+        let mut offsets = Vec::with_capacity(self.shards.len() + 1);
+        let mut remap = Vec::new();
+
+        for shard_mutex in &self.shards {
+            let shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let base = remap.len();
+            offsets.push(base);
+            remap.resize(base + shard.entries.len(), u32::MAX);
+            match &shard.map {
+                ShardMap::SingleDev(m) => {
+                    for (&ino, &idx) in m {
+                        let (size, _, nlink, _) = shard.entries.get(idx);
+                        if size == 0 {
+                            continue;
+                        }
+                        let dense = bytes.len() as u32;
+                        remap[base + idx as usize] = dense;
+                        inos.push(ino);
+                        bytes.push(size);
+                        totals.push(nlink);
+                    }
+                }
+                ShardMap::MultiDev(m) => {
+                    for (&(dev, ino), &idx) in m {
+                        let (size, _, nlink, _) = shard.entries.get(idx);
+                        if size == 0 {
+                            continue;
+                        }
+                        let dense = bytes.len() as u32;
+                        remap[base + idx as usize] = dense;
+                        keys.push((ino, dev));
+                        bytes.push(size);
+                        totals.push(nlink);
+                    }
+                }
+            }
+        }
+        offsets.push(remap.len());
+
+        let table = match fixed_dev {
+            Some(dev) if !bytes.is_empty() => LinkTable::single_dev(dev, inos, bytes, totals),
+            _ if !bytes.is_empty() => LinkTable::multi_dev(keys, bytes, totals),
+            _ => LinkTable::default(),
+        };
+        WalkLinks::remapped(table, offsets, remap, Vec::new())
+    }
+
+    fn unique_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for shard_mutex in &self.shards {
+            let shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..shard.entries.len() {
+                if let Some(sz) = shard.entries.size_of(i) {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+        total
     }
 }
 
@@ -199,6 +491,12 @@ struct EntryStat {
     nlink: u64,
     is_dir: bool,
     is_symlink: bool,
+}
+
+impl EntryStat {
+    fn is_hardlink(&self) -> bool {
+        !self.is_symlink && self.nlink > 1 && self.ino != 0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -430,7 +728,7 @@ enum OpenFail {
 struct Volume<'a> {
     dev: u64,
     fs: FsTraits,
-    hardlinks: HardlinkSet,
+    hardlinks: Arc<HardlinkSet>,
     progress: &'a ScanProgress,
     reports_progress: bool,
 }
@@ -448,10 +746,14 @@ impl<'a> Volume<'a> {
         } else {
             FsTraits::default()
         };
+        let dev = stat.map_or(0, |st| st.st_dev as u64);
         let volume = Self {
-            dev: stat.map_or(0, |st| st.st_dev as u64),
+            dev,
             fs,
-            hardlinks: HardlinkSet::new(fs.dirent_ino_is_inode),
+            hardlinks: Arc::new(HardlinkSet::new(
+                fs.dirent_ino_is_inode,
+                (dev != 0).then_some(dev),
+            )),
             progress,
             reports_progress,
         };
@@ -477,28 +779,11 @@ impl<'a> Volume<'a> {
         }
     }
 
-    fn counts(&self, st: &EntryStat) -> bool {
-        if self.dev != 0 && st.dev != self.dev {
-            return false;
-        }
-        if st.nlink <= 1 || st.ino == 0 {
-            return true;
-        }
-        if !self.hardlinks.insert(st.dev, st.ino, st.mtime) {
-            return false;
-        }
-        if let Some(shared) = &self.progress.shared_bytes {
-            shared.fetch_add(st.size, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
-    fn counted_link_mtime(&self, kind: Kind, ino: u64) -> Option<i64> {
+    fn counted_link(&self, kind: Kind, ino: u64) -> Option<(u32, LinkStat)> {
         if kind != Kind::File {
             return None;
         }
-        self.hardlinks.counted_mtime(self.dev, ino)
+        self.hardlinks.lookup(self.dev, ino)
     }
 
     fn open_child(&self, parent: &Parent, sub: Sub) -> Result<OpenDir, OpenFail> {
@@ -551,8 +836,13 @@ impl<'a> Volume<'a> {
             spilled,
         } = listing;
         let tally = tallier.tally;
-        self.record(1, tally.files, tally.bytes, tally.skipped);
-        total.add(tally.bytes, tally.files, tally.newest_mtime);
+        self.record(
+            1,
+            tally.files,
+            tally.bytes.saturating_add(tally.first_link_bytes),
+            tally.skipped,
+        );
+        tally.sum_into(&total);
 
         if subs.is_empty() && spilled.is_empty() {
             return;
@@ -655,19 +945,32 @@ impl Keep<'_> {
 #[derive(Default)]
 struct Tally {
     bytes: u64,
+    first_link_bytes: u64,
     files: u64,
     skipped: u64,
     newest_mtime: i64,
+    links: Vec<u32>,
     kept: Vec<RawNode>,
     largest: Option<RawNode>,
 }
 
 impl Tally {
+    fn sum_into(self, total: &SumAcc) {
+        total.add(self.bytes, self.files, self.newest_mtime);
+        total.add_links(self.links);
+    }
+
     fn absorb(&mut self, other: Tally) {
         self.bytes = self.bytes.saturating_add(other.bytes);
+        self.first_link_bytes = self.first_link_bytes.saturating_add(other.first_link_bytes);
         self.files += other.files;
         self.skipped += other.skipped;
         self.newest_mtime = self.newest_mtime.max(other.newest_mtime);
+        if self.links.is_empty() && self.links.capacity() < other.links.len() {
+            self.links = other.links;
+        } else {
+            self.links.extend_from_slice(&other.links);
+        }
         self.kept.extend(other.kept);
         if let Some(theirs) = other.largest
             && self
@@ -685,6 +988,7 @@ impl Tally {
         let kept_files = kept.iter().filter(|kept| !kept.is_dir).count() as u64;
         node.partial_files = !keep_all && self.files > kept_files;
         node.size = self.bytes;
+        node.links = LinkBatch::from_vec(self.links);
         node.file_count = self.files;
         node.mtime_secs = self.newest_mtime;
         sink.push_with_files(node, kept);
@@ -713,8 +1017,8 @@ impl Tallier<'_> {
         if self.is_known(name) {
             return false;
         }
-        if let Some(mtime) = self.volume.counted_link_mtime(kind, ino) {
-            self.file(name, 0, mtime, false);
+        if let Some((raw_id, stat)) = self.volume.counted_link(kind, ino) {
+            self.hardlink(name, raw_id, stat, false);
             return false;
         }
         let Ok(st) = stat_at(dir, cname) else {
@@ -733,30 +1037,62 @@ impl Tallier<'_> {
             self.tally.files += 1;
             return;
         }
-        let size = if st.is_symlink || self.volume.counts(st) {
-            st.size
-        } else {
-            0
-        };
-        self.file(name, size, st.mtime, st.is_symlink);
+        let local = self.volume.dev == 0 || self.volume.dev == st.dev;
+        if local && st.is_hardlink() {
+            let stat = LinkStat {
+                mtime: st.mtime,
+                size: st.size,
+                nlink: st.nlink,
+            };
+            let (first, raw_id) = self.volume.hardlinks.insert(st.dev, st.ino, stat);
+            return self.hardlink(name, raw_id, stat, first);
+        }
+        let size = if local || st.is_symlink { st.size } else { 0 };
+        self.file(name, size, st.mtime, st.is_symlink, None);
     }
 
-    fn file(&mut self, name: &[u8], size: u64, mtime: i64, is_symlink: bool) {
+    fn hardlink(&mut self, name: &[u8], raw_id: u32, stat: LinkStat, first: bool) {
+        if let Some(shared) = &self.volume.progress.shared_bytes {
+            if first {
+                shared.fetch_add(stat.size, Ordering::Relaxed);
+            }
+            return self.file(name, 0, stat.mtime, false, None);
+        }
+        if stat.size == 0 {
+            return self.file(name, 0, stat.mtime, false, None);
+        }
+        if first {
+            self.tally.first_link_bytes =
+                self.tally.first_link_bytes.saturating_add(stat.size);
+        }
+        self.file(name, stat.size, stat.mtime, false, Some(raw_id));
+    }
+
+    fn file(&mut self, name: &[u8], size: u64, mtime: i64, is_symlink: bool, link: Option<u32>) {
         let tally = &mut self.tally;
-        tally.bytes = tally.bytes.saturating_add(size);
+        if let Some(raw_id) = link {
+            tally.links.push(raw_id);
+        } else {
+            tally.bytes = tally.bytes.saturating_add(size);
+        }
         tally.files += 1;
         tally.newest_mtime = tally.newest_mtime.max(mtime);
         let Some(keep) = &self.keep else {
             return;
         };
+        let file = || {
+            let mut node = keep.file_node(name, size, mtime, is_symlink);
+            if let Some(raw_id) = link {
+                node.links.push(raw_id);
+            }
+            node
+        };
         if keep.all || std::str::from_utf8(name).is_ok_and(is_installer_name) {
-            tally
-                .kept
-                .push(keep.file_node(name, size, mtime, is_symlink));
+            tally.kept.push(file());
         } else if size >= CULPRIT_FILE_KEEP_MIN_BYTES
             && tally.largest.as_ref().is_none_or(|prev| size > prev.size)
         {
-            tally.largest = Some(keep.file_node(name, size, mtime, is_symlink));
+            tally.largest = Some(file());
         }
     }
 }
@@ -845,9 +1181,14 @@ impl<'a> Fanout<'a> {
             }
         }
         let tally = tallier.tally;
-        volume.record(0, tally.files, tally.bytes, tally.skipped);
+        volume.record(
+            0,
+            tally.files,
+            tally.bytes.saturating_add(tally.first_link_bytes),
+            tally.skipped,
+        );
         match &self.into {
-            FanoutInto::Total(total) => total.add(tally.bytes, tally.files, tally.newest_mtime),
+            FanoutInto::Total(total) => tally.sum_into(total),
             FanoutInto::Node { sink, parts, .. } => {
                 let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
                 parts.tallies.push((chunk + 1, tally));
@@ -860,7 +1201,11 @@ impl<'a> Fanout<'a> {
                 let mut tallies = std::mem::take(&mut parts.tallies);
                 drop(parts);
                 tallies.sort_unstable_by_key(|(order, _)| *order);
+                let total_links: usize = tallies.iter().map(|(_, p)| p.links.len()).sum();
                 let mut whole = Tally::default();
+                if total_links > 0 {
+                    whole.links.reserve_exact(total_links);
+                }
                 for (_, part) in tallies {
                     whole.absorb(part);
                 }
@@ -1119,7 +1464,12 @@ impl<'a> Tree<'a> {
             spilled,
         } = listing;
         let tally = tallier.tally;
-        volume.record(1, tally.files, tally.bytes, tally.skipped);
+        volume.record(
+            1,
+            tally.files,
+            tally.bytes.saturating_add(tally.first_link_bytes),
+            tally.skipped,
+        );
 
         let id = node.id;
         if subs.is_empty() && spilled.is_empty() {
@@ -1219,7 +1569,12 @@ fn open_hint_targets(progress: &ScanProgress) -> (Vec<HintTarget<'_>>, Vec<OpenD
     (targets, dirs)
 }
 
-fn root_as_file(mut root: RawNode, scan_path: &Path, progress: &ScanProgress) -> RawNode {
+fn root_as_file(
+    mut root: RawNode,
+    scan_path: &Path,
+    sink: &NodeSink,
+    progress: &ScanProgress,
+) -> RawNode {
     match stat_at(CWD, scan_path) {
         Ok(st) => {
             progress.files.fetch_add(1, Ordering::Relaxed);
@@ -1227,6 +1582,20 @@ fn root_as_file(mut root: RawNode, scan_path: &Path, progress: &ScanProgress) ->
             root.is_dir = false;
             root.is_symlink = st.is_symlink;
             root.size = st.size;
+            if st.is_hardlink() && st.size > 0 {
+                let set = HardlinkSet::new(false, (st.dev != 0).then_some(st.dev));
+                let (_, raw_id) = set.insert(
+                    st.dev,
+                    st.ino,
+                    LinkStat {
+                        mtime: st.mtime,
+                        size: st.size,
+                        nlink: st.nlink,
+                    },
+                );
+                sink.set_hardlinks(Arc::new(set));
+                root.links.push(raw_id);
+            }
             root.file_count = 1;
             root.mtime_secs = st.mtime;
         }
@@ -1263,6 +1632,7 @@ pub(crate) fn scan(
         .map(|fd| {
             let stat = fstat(&fd).ok();
             let (volume, dir) = Volume::rooted_at(fd, stat, progress, true);
+            sink.set_hardlinks(Arc::clone(&volume.hardlinks));
             let tree = Tree {
                 exclude,
                 volume,
@@ -1285,21 +1655,26 @@ pub(crate) fn scan(
             }
             match (&tree, root_dir) {
                 (Some(tree), Some(dir)) => tree.scan_dir(scope, dir, root, 0),
-                _ => sink.push(root_as_file(root, scan_path, progress)),
+                _ => sink.push(root_as_file(root, scan_path, sink, progress)),
             }
         });
     });
     io_pool().broadcast(|_| flush_local_progress(progress));
 
     let mut hints: Vec<SystemHint> = hint_targets
-        .iter()
-        .filter(|target| target.total.bytes() > 0)
-        .map(|target| SystemHint {
-            path: PathBuf::from(target.raw),
-            size: target.total.bytes(),
-            reason: system_reason(target.raw)
-                .unwrap_or("system data")
-                .to_string(),
+        .into_iter()
+        .filter_map(|target| {
+            let mut size = target.total.bytes();
+            if progress.shared_bytes.is_none() {
+                size = size.saturating_add(target.volume.hardlinks.unique_bytes());
+            }
+            (size > 0).then(|| SystemHint {
+                path: PathBuf::from(target.raw),
+                size,
+                reason: system_reason(target.raw)
+                    .unwrap_or("system data")
+                    .to_string(),
+            })
         })
         .collect();
     hints.sort_unstable_by(|a, b| b.size.cmp(&a.size));
@@ -1319,6 +1694,7 @@ pub(crate) fn expand(
     let was_summarized = known_names.is_none();
     let stat = fstat(&fd).ok();
     let (volume, dir) = Volume::rooted_at(fd, stat, progress, false);
+    sink.set_hardlinks(Arc::clone(&volume.hardlinks));
 
     let keep = Keep {
         parent: parent_id,
@@ -1417,7 +1793,7 @@ mod tests {
                 dir_size_counts_names,
                 dirent_ino_is_inode: false,
             },
-            hardlinks: HardlinkSet::new(false),
+            hardlinks: Arc::new(HardlinkSet::new(false, None)),
             progress: &progress,
             reports_progress: false,
         };
@@ -1427,36 +1803,61 @@ mod tests {
         assert_eq!(volume(false).dir_name_bytes(12), None);
     }
 
+    fn link_stat(mtime: i64) -> LinkStat {
+        LinkStat {
+            mtime,
+            size: 8192,
+            nlink: 3,
+        }
+    }
+
     #[test]
     fn only_regular_file_entries_are_answered_from_recorded_hardlinks() {
         let progress = ScanProgress::new();
         let volume = Volume {
             dev: 7,
             fs: FsTraits::default(),
-            hardlinks: HardlinkSet::new(true),
+            hardlinks: Arc::new(HardlinkSet::new(true, Some(7))),
             progress: &progress,
             reports_progress: false,
         };
-        assert!(volume.hardlinks.insert(7, 42, 1_000));
-        assert_eq!(volume.counted_link_mtime(Kind::File, 42), Some(1_000));
-        assert_eq!(volume.counted_link_mtime(Kind::Other, 42), None);
-        assert_eq!(volume.counted_link_mtime(Kind::Symlink, 42), None);
-        assert_eq!(volume.counted_link_mtime(Kind::File, 43), None);
+        assert!(volume.hardlinks.insert(7, 42, link_stat(1_000)).0);
+        assert_eq!(
+            volume.counted_link(Kind::File, 42).map(|(_, s)| s),
+            Some(link_stat(1_000))
+        );
+        assert_eq!(volume.counted_link(Kind::Other, 42), None);
+        assert_eq!(volume.counted_link(Kind::Symlink, 42), None);
+        assert_eq!(volume.counted_link(Kind::File, 43), None);
+
+        let empty = TestDir::new("cached-link");
+        let dir = open_dir_path(empty.path(), false).unwrap();
+        let mut tallier = Tallier {
+            volume: &volume,
+            keep: None,
+            tally: Tally::default(),
+        };
+        assert!(!tallier.is_dir_after_all(&dir, c"missing", Kind::File, 42));
+        assert_eq!(tallier.tally.skipped, 0);
+        assert_eq!(tallier.tally.files, 1);
+        assert_eq!(tallier.tally.links.len(), 1);
+        assert!(!tallier.is_dir_after_all(&dir, c"missing", Kind::File, 43));
+        assert_eq!(tallier.tally.skipped, 1);
     }
 
     #[test]
     fn hardlink_set_answers_only_when_built_for_lookups() {
-        let set = HardlinkSet::new(true);
-        assert_eq!(set.counted_mtime(1, 42), None);
-        assert!(set.insert(1, 42, 1_000));
-        assert!(!set.insert(1, 42, 2_000));
-        assert_eq!(set.counted_mtime(1, 42), Some(1_000));
-        assert_eq!(set.counted_mtime(2, 42), None);
+        let set = HardlinkSet::new(true, None);
+        assert_eq!(set.lookup(1, 42), None);
+        assert!(set.insert(1, 42, link_stat(1_000)).0);
+        assert!(!set.insert(1, 42, link_stat(2_000)).0);
+        assert_eq!(set.lookup(1, 42).map(|(_, s)| s), Some(link_stat(1_000)));
+        assert_eq!(set.lookup(2, 42), None);
 
-        let silent = HardlinkSet::new(false);
-        assert!(silent.insert(1, 42, 1_000));
-        assert!(!silent.insert(1, 42, 2_000));
-        assert_eq!(silent.counted_mtime(1, 42), None);
+        let silent = HardlinkSet::new(false, None);
+        assert!(silent.insert(1, 42, link_stat(1_000)).0);
+        assert!(!silent.insert(1, 42, link_stat(2_000)).0);
+        assert_eq!(silent.lookup(1, 42), None);
     }
 
     #[test]
@@ -1468,20 +1869,20 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let set = HardlinkSet::new(true);
+        let set = HardlinkSet::new(true, Some(7));
         let mut recorded = HashMap::new();
         for round in 0..200_000i64 {
             let ino = next() >> 20;
-            let fresh = set.insert(7, ino, round);
+            let (fresh, _) = set.insert(7, ino, link_stat(round));
             assert_eq!(fresh, !recorded.contains_key(&ino));
-            recorded.entry(ino).or_insert(round);
+            recorded.entry(ino).or_insert(link_stat(round));
         }
         for (&ino, &mtime) in &recorded {
-            assert_eq!(set.counted_mtime(7, ino), Some(mtime));
+            assert_eq!(set.lookup(7, ino).map(|(_, s)| s), Some(mtime));
         }
         for _ in 0..200_000 {
             let ino = next() >> 20;
-            assert_eq!(set.counted_mtime(7, ino), recorded.get(&ino).copied());
+            assert_eq!(set.lookup(7, ino).map(|(_, s)| s), recorded.get(&ino).copied());
         }
     }
 }
