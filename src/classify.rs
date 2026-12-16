@@ -669,6 +669,26 @@ const SYSTEM: &[SystemPath] = &[
 
 const ROOT_HEAD: usize = 5;
 
+const fn root_depth(root: &str) -> usize {
+    let bytes = root.as_bytes();
+    let (mut depth, mut i) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            depth += 1;
+        }
+        i += 1;
+    }
+    depth
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < SYSTEM.len() {
+        assert!(root_depth(SYSTEM[i].root) < ROOT_HEAD);
+        i += 1;
+    }
+};
+
 struct RootHead<'p> {
     names: [Option<&'p [u8]>; ROOT_HEAD],
     len: usize,
