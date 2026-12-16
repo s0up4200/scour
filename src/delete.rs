@@ -1,4 +1,3 @@
-use crate::classify::is_bulk_mark_safe_with;
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::model::{DirTree, DiskStats, NodeId};
 use crate::preferences::Preferences;
@@ -293,8 +292,7 @@ fn action_for(
         DeleteMode::Permanent => EffectiveAction::Permanent,
         DeleteMode::Trash => EffectiveAction::Trash,
         DeleteMode::Smart => {
-            if (!prefs.is_excluded(&n.path)
-                && is_bulk_mark_safe_with(&n.path, n.verdict, xdg, prefs.is_not_system(&n.path)))
+            if prefs.allows_bulk_mark(&n.path, n.verdict, xdg)
                 || n.path.starts_with(&xdg.trash_files)
                 || n.path.starts_with(&xdg.mac_trash)
             {
@@ -348,7 +346,7 @@ pub fn plan_delete(tree: &DirTree, ids: &[NodeId], mode: DeleteMode, dry_run: bo
         if n.deleted {
             continue;
         }
-        if !n.verdict.is_deletable() || tree.preferences.is_protected(&n.path, &xdg) {
+        if !n.verdict.is_deletable() || tree.preferences.blocks_delete(&n.path, n.is_symlink, &xdg) {
             plan.protected_skipped += 1;
             continue;
         }

@@ -1,4 +1,4 @@
-use crate::classify::{is_bulk_mark_safe_with, is_whole_unit};
+use crate::classify::is_atomic_culprit;
 use crate::disk::XdgDirs;
 use crate::delete::{
     DeleteBatchOutcome, DeleteMode, DeletePlan, DeleteProgress, DeleteSummary, EffectiveAction,
@@ -132,13 +132,7 @@ const DAY_SECS: i64 = 86_400;
 fn bulk_candidate(tree: &DirTree, id: NodeId, xdg: &XdgDirs) -> bool {
     let n = tree.node(id);
     tree.preferences.permits_bulk(n, tree.now_secs)
-        && !tree.preferences.is_excluded(&n.path)
-        && is_bulk_mark_safe_with(
-            &n.path,
-            n.verdict,
-            xdg,
-            tree.preferences.is_not_system(&n.path),
-        )
+        && tree.preferences.allows_bulk_mark(&n.path, n.verdict, xdg)
 }
 
 fn parse_age_days(input: &str) -> Option<i64> {
@@ -1366,7 +1360,7 @@ impl App {
         let culprit = self
             .tree
             .as_ref()
-            .and_then(|t| t.find_culprit(id, is_whole_unit));
+            .and_then(|t| t.find_culprit(id, is_atomic_culprit));
         let Some(c) = culprit else {
             self.set_flash("No deeper single culprit (>50%)".to_string(), false, Duration::from_secs(2));
             return;
@@ -2105,7 +2099,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId]) {
     if !node.reason.is_empty() {
         lines.push(fact("Why", Span::styled(node.reason.clone(), t.verdict_style(node.verdict))));
     }
-    if let Some(culprit) = tree.find_culprit(id, is_whole_unit) {
+    if let Some(culprit) = tree.find_culprit(id, is_atomic_culprit) {
         lines.push(fact(
             "Culprit",
             Span::styled(
@@ -2228,7 +2222,7 @@ fn draw_detail_bar(frame: &mut Frame, area: Rect, app: &App, visible: &[NodeId])
 
     let line2 = if app.focus == FocusPane::Items && !(app.nav_stack.is_empty() && app.current_category() == Category::System) {
         if let Some(id) = app.selected_node(visible) {
-            if let Some(c) = tree.find_culprit(id, is_whole_unit) {
+            if let Some(c) = tree.find_culprit(id, is_atomic_culprit) {
                 Line::from(vec![
                     Span::styled(" └ Culprit: ", Style::default().fg(t.yellow)),
                     Span::styled(c.relative, Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),

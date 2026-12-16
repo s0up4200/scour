@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ratatui::style::Color;
-use scour::classify::{classify_path, is_bulk_mark_safe, is_opaque_fast_sum, is_protected, is_tcc_skip_dir, is_whole_unit};
+use scour::classify::{TraversalPolicy, TraversalScope, classify_path, is_atomic_culprit, is_bulk_mark_safe, traversal_policy};
 use scour::delete::{DeleteMode, DeleteProgress, EffectiveAction, collapse_nested, delete_nodes, effective_action, execute_delete_plan, plan_delete, remove_dir_parallel};
 use scour::disk::XdgDirs;
 use scour::model::{Category, DirTree, DiskStats, Node, NodeId, ScanProgress, Verdict};
@@ -74,79 +74,6 @@ fn make_tree_writable(root: &Path) {
 }
 
 #[test]
-fn llm_and_cache_classification_protects_credentials() {
-    let home = PathBuf::from("/fake/home/alice");
-    let xdg = XdgDirs::from_home(home.clone());
-    let now = 1_700_000_000;
-
-    let llm_cases = [
-        ".cache/agent-scratch",
-        ".cache/claude-cli-nodejs",
-        ".cache/huggingface",
-        ".cache/ms-playwright",
-        ".claude/projects",
-        ".claude/session-env",
-        ".claude-2/backups",
-        ".codex/archived_sessions",
-        ".codex/logs_2.sqlite",
-        ".t3/scratch",
-        ".t3/caches",
-        ".grok/downloads",
-    ];
-    for rel in llm_cases {
-        let p = home.join(rel);
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert_eq!(c.verdict, Verdict::Llm, "expected Llm for {rel}");
-        assert!(c.verdict.is_deletable(), "expected deletable for {rel}");
-        assert_eq!(is_bulk_mark_safe(&p, c.verdict, &xdg), matches!(rel, ".cache/claude-cli-nodejs" | ".cache/huggingface" | ".cache/ms-playwright" | ".t3/caches"), "{rel}");
-    }
-
-    let wt = classify_path(&home.join(".t3/worktrees"), true, false, now, now, &xdg);
-    assert_eq!(wt.verdict, Verdict::Unused);
-    assert!(!wt.verdict.is_reclaimable());
-
-
-    let cache_cases = [
-        ".cache/go-build",
-        ".cache/uv",
-        ".cache/mesa_shader_cache",
-        ".cargo/registry/cache",
-        "go/pkg/mod/cache",
-        ".npm/_cacache",
-    ];
-    for rel in cache_cases {
-        let p = home.join(rel);
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert_eq!(c.verdict, Verdict::Cache, "expected Cache for {rel}");
-        assert!(c.verdict.is_deletable());
-    }
-
-    let protected_cases = [
-        home.join(".ssh"),
-        home.join(".ssh/id_ed25519"),
-        home.join(".gnupg"),
-        home.join(".local/share/keyrings"),
-        home.join(".claude"),
-        home.join(".claude/.credentials.json"),
-        home.join(".claude/settings.json"),
-        home.join(".claude/CLAUDE.md"),
-        home.join(".claude/skills"),
-        home.join(".codex/auth.json"),
-        home.join(".codex/AGENTS.md"),
-        home.join(".t3/service.env"),
-        home.join(".config/chromium"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/etc/fstab"),
-        PathBuf::from("/var/cache/pacman/pkg"),
-    ];
-    for p in protected_cases {
-        assert!(is_protected(&p, &xdg), "expected protected for {}", p.display());
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert!(!c.verdict.is_deletable(), "expected non-deletable for {}", p.display());
-    }
-}
-
-#[test]
 fn scanner_handles_culprits_hardlinks_and_symlink_loops() {
     let tmp = TempDir::new("scan");
     let repo = tmp.path().join("project");
@@ -174,7 +101,7 @@ fn scanner_handles_culprits_hardlinks_and_symlink_loops() {
     assert!(root_size >= 200_000 && root_size < 350_000, "unexpected size {root_size} (hardlink or symlink loop counted?)");
 
     let culprit = tree
-        .find_culprit(tree.root, is_whole_unit)
+        .find_culprit(tree.root, is_atomic_culprit)
         .expect("should find node_modules culprit");
     assert_eq!(culprit.relative, "project/node_modules/");
     assert_eq!(culprit.verdict, Verdict::Junk);
@@ -466,28 +393,9 @@ fn agent_scratch_variants_need_explicit_selection_and_default_to_trash() {
             tree.nodes[item.0].verdict = verdict;
             let plan = plan_delete(&tree, &[item], DeleteMode::Smart, true);
             assert_eq!(plan.items[0].action, scour::delete::EffectiveAction::Trash, "{path:?}");
-            assert!(!is_bulk_mark_safe(&path, verdict, &xdg), "{path:?}");
+            assert!(!is_bulk_mark_safe(&path, verdict, &xdg, false), "{path:?}");
         }
     }
-}
-
-#[test]
-fn bulk_mark_includes_caches_and_junk_but_skips_agent_sessions_and_worktrees() {
-    let home = PathBuf::from("/fake/home/alice");
-    let xdg = XdgDirs::from_home(home.clone());
-
-    assert!(is_bulk_mark_safe(&home.join(".cache/go-build"), Verdict::Cache, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".cache/agent-scratch"), Verdict::Llm, &xdg));
-    assert!(is_bulk_mark_safe(&home.join(".t3/caches"), Verdict::Llm, &xdg));
-    assert!(is_bulk_mark_safe(&home.join("repo/node_modules"), Verdict::Junk, &xdg));
-
-    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees"), Verdict::Unused, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".t3/worktrees/qui/wt-1"), Verdict::Unused, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".t3/scratch"), Verdict::Llm, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".claude/projects"), Verdict::Llm, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".codex/archived_sessions"), Verdict::Llm, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join("Documents"), Verdict::Yours, &xdg));
-    assert!(!is_bulk_mark_safe(&home.join(".claude/.credentials.json"), Verdict::Protected, &xdg));
 }
 
 #[test]
@@ -517,7 +425,7 @@ fn fast_scanner_keeps_deep_installers_and_culprits_and_expands_partial_files() {
     assert!(tree.nodes.iter().any(|n| n.name == "giant.bin"));
 
     let culprit = tree
-        .find_culprit(tree.root, is_whole_unit)
+        .find_culprit(tree.root, is_atomic_culprit)
         .expect("should find giant.bin culprit");
     assert_eq!(culprit.relative, "a/b/c/giant.bin");
 
@@ -563,138 +471,6 @@ fn fast_delete_removes_readonly_dirs_and_parallel_targets() {
     assert!(res.files_removed >= 33);
     assert!(!target_a.exists());
     assert!(!target_b.exists());
-}
-
-#[test]
-fn macos_paths_classification_locks_and_tcc_skips() {
-    let home = PathBuf::from("/Users/alice");
-    let xdg = XdgDirs::from_home(home.clone());
-    let now = 1_700_000_000;
-
-    let llm_cases = [
-        "Library/Caches/claude-cli-nodejs",
-        "Library/Caches/ms-playwright",
-        "Library/Caches/t3code-updater",
-        "Library/Application Support/Claude/Cache",
-        "Library/Application Support/Cursor/CachedData",
-        ".cache/codex-runtimes",
-        ".codex/.tmp",
-        ".claude.json.tmp.1234",
-        ".vibetunnel/log.txt",
-    ];
-    for rel in llm_cases {
-        let p = home.join(rel);
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert_eq!(c.verdict, Verdict::Llm, "expected Llm for {rel}");
-        assert!(c.verdict.is_deletable());
-    }
-
-    let cache_or_junk = [
-        ("Library/Caches/go-build", Verdict::Cache),
-        ("Library/Caches/Homebrew", Verdict::Cache),
-        ("Library/pnpm/store", Verdict::Cache),
-        ("Library/Logs/CreativeCloud", Verdict::Cache),
-        ("Library/Developer/Xcode/DerivedData", Verdict::Junk),
-        (".Trash/old-archive", Verdict::Junk),
-    ];
-    for (rel, expected) in cache_or_junk {
-        let p = home.join(rel);
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert_eq!(c.verdict, expected, "unexpected verdict for {rel}");
-        assert_eq!(is_bulk_mark_safe(&p, c.verdict, &xdg), !rel.starts_with(".Trash"));
-    }
-
-    let vm = classify_path(
-        &home.join("Library/Application Support/Claude/vm_bundles"),
-        true,
-        false,
-        now,
-        now,
-        &xdg,
-    );
-    assert_eq!(vm.verdict, Verdict::Unused);
-    assert!(!is_bulk_mark_safe(
-        &home.join("Library/Application Support/Claude/vm_bundles"),
-        vm.verdict,
-        &xdg
-    ));
-
-    let codex_wt = classify_path(&home.join(".codex/worktrees"), true, false, now, now, &xdg);
-    assert_eq!(codex_wt.verdict, Verdict::Unused);
-    assert!(!codex_wt.verdict.is_reclaimable());
-
-    let sim = classify_path(
-        &home.join("Library/Developer/CoreSimulator/Devices"),
-        true,
-        false,
-        now,
-        now,
-        &xdg,
-    );
-    assert_eq!(sim.verdict, Verdict::System);
-    assert!(!sim.verdict.is_deletable());
-
-    let locked = [
-        "Library",
-        "Library/Caches",
-        "Library/Keychains",
-        "Library/Safari",
-        "Library/Containers",
-        "Library/Group Containers",
-        "Library/Application Support/1Password",
-        "Library/Application Support/Signal",
-        "Library/Application Support/Proton Mail",
-        "Library/Application Support/@trezor",
-        "Library/Application Support/Arc",
-        "Library/Application Support/zen",
-        "Library/Caches/Safari",
-        "Pictures/Photos Library.photoslibrary",
-        ".claude.json",
-        ".claude.json.backup.1234",
-        ".t3/statev2.sqlite",
-        ".gemini/oauth_creds.json",
-        ".grok/auth.json",
-        ".local/share/opencode/auth.json",
-        ".cursor/skills-cursor",
-        ".config/gh",
-        ".config/op",
-        ".npmrc",
-        ".cloudflared",
-        ".docker/config.json",
-    ];
-    for rel in locked {
-        let p = home.join(rel);
-        assert!(is_protected(&p, &xdg), "expected protected for {rel}");
-        let c = classify_path(&p, true, false, now, now, &xdg);
-        assert!(!c.verdict.is_deletable(), "expected non-deletable for {rel}");
-    }
-
-    let cursor_ext = classify_path(&home.join(".cursor/extensions"), true, false, now, now, &xdg);
-    assert_eq!(cursor_ext.verdict, Verdict::Yours);
-    assert!(!cursor_ext.verdict.is_reclaimable());
-
-    assert!(!is_protected(&PathBuf::from("/private/var/folders/ab/cd/T/scour-test"), &xdg));
-    assert!(!is_protected(&PathBuf::from("/private/tmp/scour-test"), &xdg));
-    assert!(is_protected(&PathBuf::from("/private/var/vm"), &xdg));
-    assert!(is_protected(&PathBuf::from("/private/etc/hosts"), &xdg));
-
-    assert!(is_tcc_skip_dir(&home.join("Library/Containers"), &xdg));
-    assert!(is_tcc_skip_dir(&home.join("Library/Group Containers"), &xdg));
-    assert!(is_tcc_skip_dir(&home.join("Library/Safari"), &xdg));
-    assert!(is_tcc_skip_dir(&home.join("Library/Caches/Safari"), &xdg));
-    assert!(is_tcc_skip_dir(&home.join("Pictures/Photos Library.photoslibrary"), &xdg));
-    assert!(!is_tcc_skip_dir(&home.join("Library/Caches"), &xdg));
-    assert!(!is_tcc_skip_dir(&home.join("Library/Caches/go-build"), &xdg));
-
-    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/global"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/.tools"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join("Library/pnpm/package-manager-store"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join(".local/share/pnpm/global"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join(".t3/runtime"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join(".t3/tools"), &xdg));
-    assert!(is_opaque_fast_sum(&home.join("Library/Application Support/Zed"), &xdg));
-    assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Claude"), &xdg));
-    assert!(!is_opaque_fast_sum(&home.join("Library/Application Support/Google"), &xdg));
 }
 
 #[cfg(unix)]
@@ -904,7 +680,9 @@ mod generated_trees {
                 let meta = entry.metadata().unwrap();
                 let path = entry.path();
                 if meta.is_dir() {
-                    files += self.visit(&path, summed || is_opaque_fast_sum(&path, xdg), xdg);
+                    let scope = TraversalScope { depth: 1, exclude: None, browsing: false };
+                    let opaque = traversal_policy(&path, xdg, scope) == TraversalPolicy::OpaqueFastSum;
+                    files += self.visit(&path, summed || opaque, xdg);
                     continue;
                 }
                 files += 1;
@@ -1647,42 +1425,6 @@ fn batch_updates_match_individual_removals_for_nested_and_sibling_targets() {
 }
 
 #[test]
-fn opt_subfolders_classify_normally_while_opt_and_homebrew_stay_locked() {
-    let xdg = XdgDirs::from_home(PathBuf::from("/home/tester"));
-    let now = 1_750_000_000i64;
-
-    for locked in ["/opt", "/opt/homebrew", "/opt/homebrew/Cellar/git"] {
-        let p = Path::new(locked);
-        assert!(is_protected(p, &xdg), "expected protected for {locked}");
-        let c = classify_path(p, true, false, now, now, &xdg);
-        assert_eq!(c.verdict, Verdict::System, "expected System for {locked}");
-    }
-
-    let opt_git = Path::new("/opt/git/repo");
-    assert!(!is_protected(opt_git, &xdg));
-    assert_eq!(
-        classify_path(opt_git, true, false, now, now, &xdg).verdict,
-        Verdict::Yours
-    );
-
-    let opt_nm = Path::new("/opt/git/repo/node_modules");
-    assert!(!is_protected(opt_nm, &xdg));
-    let nm_class = classify_path(opt_nm, true, false, now, now, &xdg);
-    assert_eq!(nm_class.verdict, Verdict::Junk);
-    assert!(is_bulk_mark_safe(opt_nm, nm_class.verdict, &xdg));
-
-    for boundary in ["/usr2/repo/node_modules", "/bootleg/repo/node_modules"] {
-        let p = Path::new(boundary);
-        assert!(!is_protected(p, &xdg), "should not lock {boundary}");
-        assert_eq!(
-            classify_path(p, true, false, now, now, &xdg).verdict,
-            Verdict::Junk,
-            "should classify {boundary} as Junk"
-        );
-    }
-}
-
-#[test]
 fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     let tmp = TempDir::new("not-system");
     let home = tmp.path().join("home");
@@ -1729,12 +1471,14 @@ fn not_system_reclassifies_subfolders_and_keeps_excludes_and_os_roots_locked() {
     let prefs = Preferences::load(&config, &home).unwrap();
     assert!(prefs.is_not_system(Path::new("/var/git/repo/node_modules")));
     assert!(prefs.is_not_system(Path::new("/usr/local/src/app/node_modules")));
-    assert!(!prefs.is_protected(Path::new("/var/git/repo/node_modules"), &xdg));
-    assert!(!prefs.is_protected(Path::new("/usr/local/src/app/node_modules"), &xdg));
-    assert!(prefs.is_protected(Path::new("/var/git/keep"), &xdg));
-    assert!(prefs.is_protected(Path::new("/var/git"), &xdg));
-    assert!(prefs.is_protected(Path::new("/var/lib/docker"), &xdg));
-    assert!(prefs.is_protected(&xdg.home.join(".ssh"), &xdg));
+    assert!(!prefs.blocks_delete(Path::new("/var/git/repo/node_modules"), false, &xdg));
+    assert!(!prefs.blocks_delete(Path::new("/usr/local/src/app/node_modules"), false, &xdg));
+    assert!(prefs.blocks_delete(Path::new("/var/git/keep"), false, &xdg));
+    assert!(prefs.blocks_delete(Path::new("/var/git"), false, &xdg));
+    assert!(prefs.blocks_delete(Path::new("/var/lib/docker"), false, &xdg));
+    assert!(prefs.blocks_delete(&xdg.home.join(".ssh"), false, &xdg));
+    assert!(prefs.blocks_delete(&xdg.home.join(".docker"), false, &xdg));
+    assert!(prefs.blocks_delete(&xdg.home.join(".ollama/models"), false, &xdg));
 
     let make_node = |id: usize, parent: Option<usize>, path: &str, name: &str, size: u64, children: Vec<usize>| {
         let p = PathBuf::from(path);

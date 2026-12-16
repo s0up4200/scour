@@ -1,4 +1,4 @@
-use crate::classify::{classify_path_with, is_hard_protected_system_path, is_protected_with};
+use crate::classify::{SystemTier, classify_path_with, is_bulk_mark_safe, is_deletable, system_tier};
 use crate::disk::XdgDirs;
 use crate::model::{DirTree, Node, Verdict};
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,7 @@ impl Preferences {
         if prefs
             .not_system
             .iter()
-            .any(|p| is_hard_protected_system_path(p))
+            .any(|p| system_tier(p) == Some(SystemTier::HardProtected))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -140,8 +140,12 @@ impl Preferences {
         self.not_system.iter().any(|p| path.starts_with(p))
     }
 
-    pub fn is_protected(&self, path: &Path, xdg: &XdgDirs) -> bool {
-        self.is_excluded(path) || is_protected_with(path, xdg, self.is_not_system(path))
+    pub fn blocks_delete(&self, path: &Path, is_symlink: bool, xdg: &XdgDirs) -> bool {
+        self.is_excluded(path) || !is_deletable(path, is_symlink, xdg, self.is_not_system(path))
+    }
+
+    pub fn allows_bulk_mark(&self, path: &Path, verdict: Verdict, xdg: &XdgDirs) -> bool {
+        !self.is_excluded(path) && is_bulk_mark_safe(path, verdict, xdg, self.is_not_system(path))
     }
 
     pub(crate) fn reclassify_allowed(&self, nodes: &mut [Node], xdg: &XdgDirs, now_secs: i64) {
