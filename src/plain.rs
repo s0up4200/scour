@@ -1,4 +1,4 @@
-use crate::classify::is_whole_unit;
+use crate::classify::is_atomic_culprit;
 use crate::format::{self, shorten_home};
 use crate::model::{Category, DirTree, DiskStats, SystemHint, Verdict};
 use crate::theme::Theme;
@@ -230,7 +230,7 @@ fn render_plain(tree: &DirTree, opts: PlainOptions) -> String {
                 c.reset,
             );
             if focus != Category::QuickClean
-                && let Some(culprit) = tree.find_culprit(id, is_whole_unit)
+                && let Some(culprit) = tree.find_culprit(id, is_atomic_culprit)
             {
                 let _ = writeln!(
                     out,
