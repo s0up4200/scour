@@ -1,6 +1,6 @@
 use crate::classify::{
-    Classification, category_for_top_home_entry, classify_path, is_agent_container_name,
-    is_bulk_mark_safe_with, is_cache_entry,
+    Classification, QuickCleanPolicy, category_for_top_home_entry, classify_path,
+    is_agent_container_name, is_bulk_mark_safe_with, is_cache_entry, quick_clean_policy,
 };
 use crate::disk::{XdgDirs, query_disk_stats};
 use crate::format::now_epoch_secs;
@@ -1006,7 +1006,11 @@ fn collect_quick_clean_rec(
         return;
     }
 
-    if node.is_dir && (depth == 0 || !is_cache_entry(&node.path, xdg)) {
+    if node.is_dir
+        && (depth == 0
+            || !is_cache_entry(&node.path, xdg)
+            || quick_clean_policy(&node.path, xdg) == QuickCleanPolicy::DescendContainer)
+    {
         for &cid in &node.children {
             collect_quick_clean_rec(nodes, cid, xdg, prefs, containers, depth + 1, out);
         }

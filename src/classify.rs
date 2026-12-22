@@ -92,6 +92,8 @@ const TEST_RIG: &str = "agent test rig / temp artifact · safe to delete";
 const XCODE_CACHE: &str = "Xcode / Simulator cache · re-downloads on demand";
 const ANDROID: &str = "Android SDK / emulator AVDs · manage via Android Studio";
 const PACKAGE_STORE: &str = "package manager store/cache · rebuilds on install";
+const MODEL_CACHE: &str = "ML/LLM model weights cache · re-downloads on demand";
+const HUGGING_FACE: &str = "Hugging Face home · open to clean models and datasets inside";
 const CARGO: &str = "Cargo downloaded crate cache · re-fetches on build";
 
 const AGENT_HOMES: &[&str] = &[
@@ -819,6 +821,11 @@ const LOCKS: &[Lock] = &[
     subtree(DATA, &[OneOf(&["keyrings", "pki"])], CREDENTIALS),
     subtree(DATA, &[At("opencode/auth.json")], CREDENTIALS),
     subtree(
+        CACHE,
+        &[At("huggingface"), OneOf(&["token", "stored_tokens"])],
+        CREDENTIALS,
+    ),
+    subtree(
         HOME,
         &[
             At("Library/Application Support"),
@@ -893,6 +900,7 @@ const LOCKS: &[Lock] = &[
     .tcc(),
     container(HOME, &[], CONTAINER),
     container(CACHE, &[], CONTAINER),
+    container(CACHE, &[At("huggingface")], HUGGING_FACE),
     container(CONFIG, &[], CONTAINER),
     container(DATA, &[], CONTAINER),
     container(DATA, &[At("Trash")], CONTAINER),
@@ -1083,7 +1091,6 @@ const RULES: &[Rule] = &[
     rule(
         CACHE,
         &[OneOfCi(&[
-            "huggingface",
             "transformers",
             "torch",
             "whisper",
@@ -1093,9 +1100,33 @@ const RULES: &[Rule] = &[
             "triton",
         ])],
         Verdict::Llm,
-        "ML/LLM model weights cache · re-downloads on demand",
+        MODEL_CACHE,
     )
     .bulk(),
+    rule(
+        CACHE,
+        &[
+            At("huggingface"),
+            OneOf(&["hub", "xet", "datasets", "assets", "modules"]),
+        ],
+        Verdict::Llm,
+        MODEL_CACHE,
+    )
+    .bulk(),
+    rule(
+        CACHE,
+        &[At("huggingface")],
+        Verdict::Yours,
+        "Hugging Face settings · only its download folders are caches",
+    )
+    .manual_only(),
+    rule(
+        CACHE,
+        &[At("rclone")],
+        Verdict::Unused,
+        "rclone cache · may hold files that are not uploaded yet",
+    )
+    .manual_only(),
     rule(
         CACHE,
         &[OneOfCi(&[
@@ -1547,6 +1578,18 @@ const RULES: &[Rule] = &[
     tool_managed(DATA, &[OneOf(&["mise", "nvim", "zed"])]).fast(),
     tool_managed(DATA, &[At("uv/python")]).fast(),
     tool_managed(HOME, &[At(".rustup/toolchains")]).fast(),
+    tool_managed(HOME, &[At(".asdf/installs")]),
+    tool_managed(HOME, &[At(".volta/tools")]),
+    tool_managed(HOME, &[At(".fnm")]),
+    tool_managed(DATA, &[At("fnm")]),
+    tool_managed(CONFIG, &[At("yarn/global")]),
+    tool_managed(DATA, &[At("yarn/global")]),
+    tool_managed(CONFIG, &[At("coc/extensions")]),
+    tool_managed(DATA, &[At("code-server/extensions")]),
+    tool_managed(
+        HOME,
+        &[OneOf(&[".vscode-server", ".vscode-server-insiders"])],
+    ),
     tool_managed(HOME, &[At("Library/Application Support"), Ci("google")]),
     tool_managed(
         HOME,
@@ -1554,6 +1597,8 @@ const RULES: &[Rule] = &[
     )
     .fast(),
 ];
+
+static NPM_GLOBAL: Rule = tool_managed(HOME, &[]);
 
 const FAST_SUM: &[(Anchor, &[Seg])] = &[
     (HOME, &[Name(is_agent_home_except_t3), Any]),
@@ -1861,10 +1906,22 @@ impl Matched {
     }
 }
 
-fn path_rule(rels: &Rels) -> Option<&'static Rule> {
+fn path_rule(path: &Path, rels: &Rels) -> Option<&'static Rule> {
     RULES
         .iter()
         .find(|rule| rels.hits(rule.at, rule.path, rule.scope))
+        .or_else(|| is_npm_global(path).then_some(&NPM_GLOBAL))
+}
+
+fn is_npm_global(path: &Path) -> bool {
+    let is_lib_modules = |modules: &Path| {
+        file_name_bytes(modules) == Some(b"node_modules")
+            && modules.parent().and_then(file_name_bytes) == Some(b"lib")
+    };
+    contains_ci(path.as_os_str().as_encoded_bytes(), "lib/node_modules")
+        && path.ancestors().any(|modules| {
+            is_lib_modules(modules) && !modules.with_file_name("package.json").exists()
+        })
 }
 
 fn matched(path: &Path, rels: &Rels, is_symlink: bool, allow_system: bool) -> Option<Matched> {
@@ -1886,7 +1943,7 @@ fn matched(path: &Path, rels: &Rels, is_symlink: bool, allow_system: bool) -> Op
     if rels.in_trash() {
         return Some(Matched::Trash);
     }
-    path_rule(rels).map(Matched::Rule)
+    path_rule(path, rels).map(Matched::Rule)
 }
 
 pub fn classify_path(
@@ -2066,7 +2123,7 @@ pub fn quick_clean_policy(path: &Path, xdg: &XdgDirs) -> QuickCleanPolicy {
     {
         return QuickCleanPolicy::DescendContainer;
     }
-    path_rule(&rels).map_or(QuickCleanPolicy::CandidateIfReclaimable, |rule| rule.quick)
+    path_rule(path, &rels).map_or(QuickCleanPolicy::CandidateIfReclaimable, |rule| rule.quick)
 }
 
 pub fn home_bucket_policy(path: &Path, xdg: &XdgDirs) -> HomeBucketPolicy {

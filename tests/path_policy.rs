@@ -145,6 +145,16 @@ fn tool_managed_folders_keep_installed_dependencies_out_of_quick_clean_and_bulk_
         ".local/share/nvim",
         ".local/share/zed",
         ".rustup/toolchains",
+        ".asdf/installs",
+        ".volta/tools",
+        ".fnm",
+        ".local/share/fnm",
+        ".config/yarn/global",
+        ".local/share/yarn/global",
+        ".config/coc/extensions",
+        ".local/share/code-server/extensions",
+        ".vscode-server",
+        ".vscode-server-insiders",
         "Library/Application Support/Code",
         "Library/Application Support/Slack",
     ];
@@ -751,7 +761,7 @@ fn files_inside_leaf_cache_folders_inherit_the_folder_rule() {
         (".claude/cache", Verdict::Llm),
         (".t3/caches", Verdict::Llm),
         ("Library/Caches/Homebrew", Verdict::Cache),
-        (".cache/huggingface", Verdict::Llm),
+        (".cache/huggingface/hub", Verdict::Llm),
     ] {
         let root = seen(&xdg, &at(&xdg, leaf), true);
         assert_eq!((root.verdict, root.bulk), (verdict, true), "{leaf}");
@@ -1017,7 +1027,7 @@ fn agent_session_and_cache_rules_keep_their_bulk_mark_split() {
         (".cache/agent-scratch", false),
         (".cache/AGENT-scratch/nested", false),
         (".cache/claude-cli-nodejs", true),
-        (".cache/huggingface", true),
+        (".cache/huggingface/hub", true),
         (".cache/ms-playwright", true),
         (".cache/codex-runtimes", true),
         (".cache/t3code-updater", true),
@@ -1405,4 +1415,150 @@ fn culprit_jump_stops_at_rust_targets_but_descends_into_other_target_folders() {
     for plain in ["dist", "src", "target"] {
         assert!(!is_atomic_culprit(&tmp.0.join("x").join(plain)), "{plain}");
     }
+}
+
+#[test]
+fn hugging_face_downloads_clean_while_its_login_and_settings_stay() {
+    for (xdg, root) in [
+        (linux("/home/alice"), ".cache/huggingface"),
+        (macos("/Users/alice"), ".cache/huggingface"),
+    ] {
+        let home = at(&xdg, root);
+        assert!(!is_deletable(&home, false, &xdg, false));
+        assert_eq!(
+            quick_clean_policy(&home, &xdg),
+            QuickCleanPolicy::DescendContainer
+        );
+        for login in ["token", "stored_tokens"] {
+            assert_locked(
+                &xdg,
+                &home.join(login),
+                Protection::EntireSubtree {
+                    reason: CREDENTIALS,
+                },
+            );
+        }
+        for downloads in ["hub", "xet", "datasets", "assets", "modules"] {
+            let s = seen(&xdg, &home.join(downloads), true);
+            assert_eq!((s.verdict, s.bulk), (Verdict::Llm, true), "{downloads}");
+        }
+        for kept in ["accelerate", "accelerate/default_config.yaml", "unknown"] {
+            let s = seen(&xdg, &home.join(kept), false);
+            assert_eq!(
+                (s.verdict, s.bulk, s.quick),
+                (Verdict::Yours, false, QuickCleanPolicy::ExcludeSubtree),
+                "{kept}"
+            );
+        }
+    }
+    let mut moved = linux("/home/alice");
+    moved.cache = PathBuf::from("/srv/alice-cache");
+    assert_locked(
+        &moved,
+        Path::new("/srv/alice-cache/huggingface/token"),
+        Protection::EntireSubtree {
+            reason: CREDENTIALS,
+        },
+    );
+}
+
+#[test]
+fn rclone_cache_with_pending_uploads_is_never_bulk_cleaned() {
+    let mac = macos("/Users/alice");
+    let linux = linux("/home/alice");
+    for (xdg, root) in [(&linux, ".cache/rclone"), (&mac, "Library/Caches/rclone")] {
+        for inner in ["", "vfs/drive/draft.docx", "vfsMeta/drive", "bisync"] {
+            let s = seen(xdg, &at(xdg, root).join(inner), true);
+            assert_eq!(
+                (s.verdict, s.bulk, s.quick),
+                (Verdict::Unused, false, QuickCleanPolicy::ExcludeSubtree),
+                "{root}/{inner}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn global_npm_packages_stay_while_project_dependencies_clean() {
+    let tmp = TempDir::new("npm-prefix");
+    let xdg = linux(tmp.0.to_str().unwrap());
+    for (dir, has_manifest) in [
+        (".npm-global/lib", false),
+        (".local/lib", false),
+        ("tools/node-22/lib", false),
+        ("projects/app", true),
+        ("projects/app/packages/lib", true),
+    ] {
+        fs::create_dir_all(at(&xdg, dir).join("node_modules/pkg/node_modules/dep")).unwrap();
+        fs::write(
+            at(&xdg, dir).join("node_modules/pkg/node_modules/dep/index.js"),
+            vec![b'x'; 8192],
+        )
+        .unwrap();
+        if has_manifest {
+            fs::write(at(&xdg, dir).join("package.json"), b"{}").unwrap();
+        }
+        for modules in ["node_modules", "node_modules/pkg/node_modules"] {
+            let s = seen(&xdg, &at(&xdg, dir).join(modules), true);
+            let expected = if has_manifest {
+                (Verdict::Junk, true, QuickCleanPolicy::CandidateIfReclaimable)
+            } else {
+                (Verdict::Yours, false, QuickCleanPolicy::ExcludeSubtree)
+            };
+            assert_eq!((s.verdict, s.bulk, s.quick), expected, "{dir}/{modules}");
+        }
+    }
+    assert_eq!(
+        seen(&xdg, &at(&xdg, "projects/app/lib/other"), true).verdict,
+        Verdict::Yours
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn quick_clean_lists_only_downloads_and_project_dependencies() {
+    let tmp = TempDir::new("quick-clean-logins");
+    let home = &tmp.0;
+    for rel in [
+        ".cache/huggingface/hub/models--a/blobs/weights",
+        ".cache/huggingface/token",
+        ".cache/huggingface/stored_tokens",
+        ".cache/huggingface/accelerate/default_config.yaml",
+        ".cache/rclone/vfs/drive/draft.docx",
+        ".npm-global/lib/node_modules/typescript/index.js",
+        ".volta/tools/image/node/24/lib/node_modules/npm/index.js",
+        ".config/yarn/global/node_modules/typescript/index.js",
+        ".vscode-server/bin/abc/node_modules/pkg/index.js",
+        "projects/app/node_modules/pkg/index.js",
+    ] {
+        let path = home.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![b'x'; 8192]).unwrap();
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_scour"))
+        .args(["--json", "--no-system"])
+        .env_clear()
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut listed: Vec<_> = report["quick_clean"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let path = Path::new(item["path"].as_str().unwrap());
+            path.strip_prefix(home).unwrap().to_path_buf()
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            PathBuf::from(".cache/huggingface/hub"),
+            PathBuf::from("projects/app/node_modules"),
+        ]
+    );
 }
